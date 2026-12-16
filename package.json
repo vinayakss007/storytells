@@ -1,0 +1,34 @@
+{
+  "name": "storyloom",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Storyloom — an AI automated novel writing studio with a persistent story memory engine.",
+  "scripts": {
+    "dev": "next dev -H 0.0.0.0 -p 3002",
+    "build": "next build",
+    "start": "next start -H 0.0.0.0 -p 3002",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "docx": "^9.17.0",
+    "jszip": "^3.10.2",
+    "lucide-react": "^1.92.0",
+    "next": "16.5.2",
+    "pdfkit": "^0.21.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/pdfkit": "^0.17.7",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
