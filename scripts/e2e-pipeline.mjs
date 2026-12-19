@@ -135,6 +135,7 @@ function chapterRows(projectId) {
 // ---------------------------------------------------------------------------
 let memoryChapter1Calls = 0;
 let writingDelayMs = 0;
+let auditDelayMs = 0;
 
 const blueprintPayload = {
   story_bible: {
@@ -268,7 +269,11 @@ const mock = http.createServer((req, res) => {
       }
       const parsed = JSON.parse(body);
       const system = parsed?.messages?.[0]?.content || '';
-      const delay = system.includes('master fiction author writing') ? writingDelayMs : 0;
+      const delay = system.includes('master fiction author writing')
+        ? writingDelayMs
+        : system.includes('ruthless continuity editor')
+          ? auditDelayMs
+          : 0;
       setTimeout(() => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
@@ -418,8 +423,9 @@ try {
     `stages=${t3JobStages.join(',')}`,
   );
 
-  // ---- Test 4: Stop aborts an in-flight chapter; a new auto-write finishes the book ----
-  writingDelayMs = 1200;
+  // ---- Test 4: Stop aborts an in-flight audit; the draft is preserved and a new auto-write finishes the book ----
+  writingDelayMs = 0;
+  auditDelayMs = 2500;
   const t4 = await createProject('Verify Job Controls', customConfig);
   const start4 = await api('POST', `/api/projects/${t4}/auto-write`, {});
   check('control-test auto-write starts', start4.status === 202 && Boolean(start4.data?.job?.id));
@@ -427,9 +433,9 @@ try {
     const row = db
       .prepare('SELECT status FROM chapters WHERE project_id = ? AND chapter_number = 1')
       .get(t4);
-    return row?.status === 'writing';
+    return row?.status === 'auditing';
   }, 20000);
-  check('Chapter 1 reaches the in-flight writing state', inFlight);
+  check('Chapter 1 reaches the in-flight auditing state', inFlight);
   const stop4 = await api('POST', `/api/projects/${t4}/job`, { action: 'stop' });
   check('stop request is accepted', stop4.status === 200 && stop4.data?.job?.status === 'stopped', `status=${stop4.status} job=${stop4.data?.job?.status}`);
   const stopped4 = await waitJob(t4, { timeoutMs: 15000, until: (job) => job.status === 'stopped' });
@@ -444,7 +450,21 @@ try {
     t4AfterStop[0]?.status === 'planned' && t4AfterStop[0]?.word_count === 0,
     JSON.stringify(t4AfterStop),
   );
+  const interrupted = await waitFor(
+    async () =>
+      db.prepare("SELECT 1 AS found FROM chapter_versions WHERE project_id = ? AND label = 'Interrupted draft'").all(t4)
+        .length > 0,
+    10000,
+  )
+    ? db.prepare("SELECT content FROM chapter_versions WHERE project_id = ? AND label = 'Interrupted draft'").all(t4)
+    : [];
+  check(
+    'interrupted draft is preserved as a restorable version',
+    interrupted.length >= 1 && interrupted[0].content.trim().length > 0,
+    `versions=${interrupted.length}`,
+  );
   writingDelayMs = 0;
+  auditDelayMs = 0;
   const restart4 = await api('POST', `/api/projects/${t4}/auto-write`, {});
   check('a new auto-write can restart after stop', restart4.status === 202);
   const job4 = await waitJob(t4, { timeoutMs: 60000 });
