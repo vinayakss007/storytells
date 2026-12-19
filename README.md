@@ -74,6 +74,26 @@ npm run build
 npm run start     # serves on 0.0.0.0:3002
 ```
 
+By default the web server also runs background jobs. For an always-on deployment where
+writing must continue across web restarts and redeploys, run the worker separately:
+
+```bash
+STORYLOOM_INLINE_WORKER=0 npm run start   # web only
+npm run worker                           # background writer (separate process)
+```
+
+### Docker (always-on)
+
+`docker-compose.yml` runs the web UI and a dedicated worker against one shared SQLite
+volume, both with `restart: unless-stopped`:
+
+```bash
+docker compose up -d --build
+```
+
+Open **http://localhost:3002**. The `storyloom-data` volume keeps the database (and the
+worker queue) across restarts.
+
 ### Scripts
 
 | Script | What it does |
@@ -81,8 +101,10 @@ npm run start     # serves on 0.0.0.0:3002
 | `npm run dev` | Next.js dev server on port 3002 |
 | `npm run build` | Production build |
 | `npm run start` | Serve the production build on port 3002 |
+| `npm run worker` | Dedicated background job worker (for always-on deployments) |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run test:e2e` | End-to-end check; run it while the dev server is on port 3002 |
+| `npm run test:pipeline` | Background-job/preflight/controls check; run it while the dev server is on port 3002 |
 
 ---
 
@@ -226,7 +248,7 @@ SQLite foreign keys are enabled and use `ON DELETE CASCADE` from projects.
 - **Resync memory** can also be started manually for the selected chapter.
 - If a job is paused or stopped mid-way, the next chapter is anchored to the replayed state so a later resume continues correctly.
 - **Previous-chapter preflight** (`lib/pipeline/preflight.ts`) runs before every chapter write. It checks every earlier chapter for missing/incomplete content and missing/stale memory. Auto-write repairs stale memory by rolling back to a saved `memory_before` snapshot and replaying memory extraction; interactive writes require clean previous memory and return `409` otherwise. Each check and repair is recorded in `job_events`.
-- On startup, running jobs become paused, writing projects become paused, and chapters stuck in `writing` or `auditing` are reset to `planned`. The job supervisor then resumes autopilot jobs that were interrupted by the restart.
+- On startup, running jobs whose worker heartbeat is stale become paused, writing projects without live work become paused, and chapters stuck in `writing` or `auditing` are saved as an **Interrupted draft** version and reset to `planned`. The job supervisor then resumes autopilot jobs that were interrupted by the restart.
 
 ---
 
@@ -238,15 +260,18 @@ SQLite foreign keys are enabled and use `ON DELETE CASCADE` from projects.
 - **Pause** takes effect after the current step finishes. Pause turns autopilot off so the supervisor does not resume the job.
 - **Resume** turns autopilot on again, resets the job retry counter, and continues from the next step.
 - **Stop** aborts the in-flight request, turns autopilot off, keeps completed chapters and their memory, and leaves the project paused so it can be continued later.
-- **Background supervisor** — `instrumentation.ts` starts the supervisor when the server boots; the root layout, `/api/health`, `/api/tasks`, and job routes also lazily start it as a safety net. Every 10 seconds it writes a worker heartbeat and checks the jobs table so work keeps moving with no browser open:
-  - A running job with no active worker (for example after a hot reload) is scheduled again.
+- **Background supervisor** — `instrumentation.ts` starts the supervisor when the server boots; the root layout, `/api/health`, `/api/tasks`, and job routes also lazily start it as a safety net. Every 5 seconds it writes a worker heartbeat and checks the jobs table so work keeps moving with no browser open:
+  - A running job whose worker lease is stale or empty is claimed atomically and scheduled again (for example after a crash or hot reload).
   - An autopilot job paused by a server crash or restart (`auto_resume = 1`) is set back to running and scheduled.
   - A failed autopilot job is restarted automatically after a 30-second cooldown, up to 5 job-level retries. After that, `auto_resume` is cleared and the job waits for the user.
   - Explicit user Pause and Stop set `auto_resume = 0`, so the supervisor never overrides them. Starting a new job retires old failed or stopped jobs so they cannot wake up later.
   - Worker liveness (`workerId`, PID, heartbeat) is persisted in `app_settings` and shown on `/tasks`.
+- **Job ownership lease** — a worker claims a job with a conditional SQL update and renews `heartbeat_at` while it works. Another process can take over only after the heartbeat is 45 seconds stale, so two servers can never write the same project at once.
+- **Graceful shutdown** — on `SIGTERM`/`SIGINT` the worker pauses its running jobs, clears its lease so a restarted worker resumes immediately, and aborts in-flight model calls. The pipeline rolls back the unfinished chapter as it unwinds.
+- **Crash-safe chapters** — a chapter caught mid-generation is saved as an **Interrupted draft** version before the live row is reset, so a crash during audit or memory extraction never loses the prose. SQLite runs with `synchronous = FULL`, so each committed chapter and memory snapshot survives a host crash.
 - Progress shows chapter counts, percent, input/output tokens, and estimated cost (by provider pricing in `lib/llm/pricing.ts`; Demo writer is $0).
 
-The runner and supervisor live in the server process. One app instance per database; do not scale horizontally against the same SQLite file. Background work pauses only when no server process is running (for example after a full stop or during a deploy); autopilot jobs resume when a server starts again.
+The runner can run inside the web server (default) or as the dedicated `npm run worker` process (`STORYLOOM_INLINE_WORKER=0` on the web server). Use one SQLite database; the lease makes a web + worker pair safe. Background work pauses only when no worker process is running at all; jobs resume when a worker or server starts again.
 
 ---
 
@@ -386,8 +411,8 @@ SSE events on the write stream: `status`, `context`, `token`, `draft`, `audit`, 
 ## Current limitations
 
 - Accounts are local and optional for ownership display; they are not a security boundary or multi-tenant access control. Run the app locally or put it behind your own access control before exposing it to a network.
-- The job runner is in-process and single-node. Use one server instance per SQLite database.
+- The job runner is single-node: one web process and one worker process against the same SQLite file. The heartbeat lease prevents double-writing, but do not run many workers against one database file on a network filesystem.
 - The Demo writer is a deterministic fallback for exploring the product without keys; use a real LLM provider for full-length, publishable prose.
 - Cost estimates are based on a static pricing table and may differ from your provider's current rates.
 - Free reasoning models can take several minutes per stage. Background auto-write keeps running with no browser open; interactive chapter writes stream to the tab that started them.
-- Run `npm run test:e2e` while the dev server is running to check settings, all LLM provider routes against a local mock server, web research with live Wikipedia search, and the research → lore → chapter-context flow. Use `npm run typecheck` and `npm run build` for the compile checks.
+- Run `npm run test:e2e` while the dev server is running to check settings, all LLM provider routes against a local mock server, web research with live Wikipedia search, and the research → lore → chapter-context flow. Run `npm run test:pipeline` to check background auto-write, previous-work preflight repair, memory-failure recovery, task usage attribution, and Stop/restart controls. Use `npm run typecheck` and `npm run build` for the compile checks.
