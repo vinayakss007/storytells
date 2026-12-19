@@ -336,6 +336,8 @@ export function finalizeChapterWithMemory(args: {
   extraction: MemoryExtraction;
   patch: ChapterPatch;
   versionLabel: string;
+  /** True when Stage 4 failed and the chapter was saved with placeholder memory. */
+  memoryStale?: boolean;
 }): Chapter {
   const project = getProject(args.projectId);
   if (!project) throw new Error('Project not found.');
@@ -352,7 +354,7 @@ export function finalizeChapterWithMemory(args: {
       memoryDiff: args.extraction,
       memoryBefore: before,
       memoryAfter: after,
-      memoryStale: false,
+      memoryStale: args.memoryStale === true,
     });
     createChapterVersion(args.chapterId, args.versionLabel);
     return getChapterById(args.chapterId)!;

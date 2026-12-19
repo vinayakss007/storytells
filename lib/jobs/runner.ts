@@ -20,7 +20,7 @@ import {
 } from '@/lib/db/jobs';
 import { runChapterPipeline } from '@/lib/pipeline/write';
 import { ensurePreviousWorkReady } from '@/lib/pipeline/preflight';
-import { allChaptersCompleted, replayMemoryRange } from '@/lib/pipeline/memory';
+import { allChaptersCompleted, replayMemoryRange, restoreMemoryState } from '@/lib/pipeline/memory';
 import { approveBlueprint, generateBlueprint } from '@/lib/pipeline/blueprint';
 import type { Job } from '@/lib/types';
 
@@ -283,6 +283,7 @@ export class JobRunner {
     const projectId = job.projectId;
     const project = getProject(projectId);
     if (!project) throw new Error('Project not found.');
+    if (getJob(job.id)?.status !== 'running') return;
 
     setProjectStatus(projectId, 'writing');
     const controller = new AbortController();
@@ -429,7 +430,7 @@ export class JobRunner {
       const latest = getJob(jobId);
       if (!latest || latest.status !== 'running') return;
       try {
-        await generateBlueprint(projectId, { signal });
+        await generateBlueprint(projectId, { signal, jobId });
         const afterGenerate = getJob(jobId);
         if (!afterGenerate || afterGenerate.status !== 'running' || signal.aborted) return;
         approveBlueprint(projectId);
@@ -503,6 +504,7 @@ export class JobRunner {
     const projectId = job.projectId;
     const project = getProject(projectId);
     if (!project) throw new Error('Project not found.');
+    if (getJob(job.id)?.status !== 'running') return;
 
     const firstStale = getFirstStaleChapter(projectId);
     if (!firstStale) {
@@ -534,13 +536,27 @@ export class JobRunner {
 
     const controller = new AbortController();
     this.controllers.set(job.id, controller);
+
+    // Prefer the snapshot captured before the first stale chapter. Older or
+    // migrated data without one falls back to the previous chapter's saved state.
+    const startChapter = getChapterByNumber(projectId, rangeStart);
+    const previousChapter = rangeStart > 1 ? getChapterByNumber(projectId, rangeStart - 1) : null;
+    const rollbackToStart = Boolean(startChapter?.memoryBefore);
+    if (!rollbackToStart && previousChapter?.memoryAfter) {
+      restoreMemoryState(projectId, previousChapter.memoryAfter);
+    } else if (!rollbackToStart) {
+      console.warn(
+        `[jobs] resync job ${job.id} starts at Chapter ${rangeStart} without a rollback snapshot.`,
+      );
+    }
+
     let result;
     try {
       result = await replayMemoryRange({
         projectId,
         fromChapter: rangeStart,
         toChapter: rangeEnd,
-        rollbackToStart: true,
+        rollbackToStart,
         jobId: job.id,
         signal: controller.signal,
         shouldContinue: () => {

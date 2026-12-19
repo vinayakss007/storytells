@@ -187,7 +187,7 @@ Reads the finalized chapter and extracts strict JSON:
 - `guide_additions` — 1–5 short bullets for the whole-book book guide.
 - `next_chapter_seed` — 1–3 sentences that hand off to the next chapter, aligned with its beat sheet (empty for the final chapter).
 
-The updates are committed in a single transaction together with the chapter's `memory_before` / `memory_after` snapshots and `memory_diff`. Chapter N+1 therefore starts from accurate memory.
+The updates are committed in a single transaction together with the chapter's `memory_before` / `memory_after` snapshots and `memory_diff`. Chapter N+1 therefore starts from accurate memory. If memory extraction fails, the finished chapter is still saved but marked stale so the previous-work preflight repairs its memory before the next chapter is written.
 
 ### JSON validation and retries
 

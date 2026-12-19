@@ -263,6 +263,7 @@ export async function runChapterPipeline(
 
   let finalized = false;
   let finalChapter: Chapter | null = null;
+  let memoryExtractionFailed = false;
   let warning: string | undefined;
 
   try {
@@ -506,6 +507,9 @@ export async function runChapterPipeline(
     } catch (error) {
       if ((error as Error)?.name === 'AbortError' || options.signal?.aborted) throw error;
       // Do not lose a finished chapter because the archivist call failed.
+      // Mark its memory stale so the previous-work preflight repairs it before
+      // the next chapter reads story memory.
+      memoryExtractionFailed = true;
       warning = [warning, `Memory extraction failed: ${errorMessage(error)}`].filter(Boolean).join(' ');
       extraction = {
         chapter_summary: `Chapter ${chapterNumber}, "${chapter.beatSheet.title}", was written but its memory update did not complete. Re-sync memory to fix this.`,
@@ -533,6 +537,7 @@ export async function runChapterPipeline(
         contextSnapshot: context,
       },
       versionLabel: options.versionLabel || (regenerate ? 'Regenerated' : 'Generated'),
+      memoryStale: memoryExtractionFailed,
     });
     finalized = true;
     emit({ type: 'memory', diff: extraction, summary: finalChapter.summary150Words });

@@ -2,6 +2,7 @@ import { ApiError, handleRouteError, parseChapterNumber, readJson } from '@/lib/
 import { assertStoryEditable, requireProject } from '@/lib/api/guards';
 import { writeRequestSchema } from '@/lib/api/validation';
 import { getChapterByNumber, getNextIncompleteChapter } from '@/lib/db/chapters';
+import { ensurePreviousWorkReady } from '@/lib/pipeline/preflight';
 import { runChapterPipeline } from '@/lib/pipeline/write';
 import type { SSEEvent } from '@/lib/types';
 
@@ -36,6 +37,11 @@ export async function POST(request: Request, { params }: Params): Promise<Respon
     } else if (chapter.status !== 'completed') {
       throw new ApiError(409, 'Only a completed chapter can be regenerated.');
     }
+
+    // Run the previous-work check before opening the SSE stream so incomplete
+    // chapters or stale story memory return a real 409 JSON response instead
+    // of a 200 stream that fails in its first event.
+    await ensurePreviousWorkReady(id, chapterNumber, { repair: false });
 
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({

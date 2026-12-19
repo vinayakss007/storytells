@@ -95,7 +95,7 @@ function normalizeBlueprint(parsed: BlueprintParsed, project: Project): Blueprin
 /** Call Stage 1 and persist the complete blueprint, replacing any earlier planned chapters. */
 export async function generateBlueprint(
   projectId: string,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; jobId?: string | null } = {},
 ): Promise<ProjectOverview> {
   const project = getProject(projectId);
   if (!project) throw new BlueprintError('Project not found.');
@@ -109,6 +109,7 @@ export async function generateBlueprint(
   const onUsage = (usage: LLMUsage) => {
     recordUsage({
       projectId,
+      jobId: options.jobId ?? null,
       stage: 'blueprint',
       provider: project.modelConfig.provider,
       model,
