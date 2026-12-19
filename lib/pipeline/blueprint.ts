@@ -27,6 +27,7 @@ import {
 } from './prompts';
 import type { BlueprintPayload, ChapterBeatSheet, Project, ProjectOverview } from '@/lib/types';
 import { getProjectOverview } from '@/lib/db/overview';
+import { describeResearch, gatherPremiseResearch, renderResearchNotes } from '@/lib/research/auto';
 
 export class BlueprintError extends Error {
   constructor(message: string) {
@@ -138,6 +139,17 @@ export async function generateBlueprint(
     });
   };
 
+  // Best-effort real-world research before planning, so the Story Bible starts from
+  // accurate facts. Search failures never block blueprint generation.
+  const premiseResearch = await gatherPremiseResearch({ project, jobId: options.jobId, signal: options.signal });
+  const researchText = renderResearchNotes(premiseResearch);
+  if (premiseResearch.length > 0) {
+    if (options.jobId) appendJobEvent(options.jobId, projectId, 'research', describeResearch(premiseResearch));
+    else console.log(`[research] ${describeResearch(premiseResearch)}`);
+  }
+  const withResearch = (prompt: string): string =>
+    researchText ? `${prompt}\n\n=== WEB RESEARCH NOTES (real-world accuracy) ===\n${researchText}` : prompt;
+
   // Large blueprints are generated in parts: one call for the story core and
   // short batches of chapter beats. Reasoning models otherwise spend the whole
   // output budget thinking about the entire document and never emit it.
@@ -149,7 +161,7 @@ export async function generateBlueprint(
       config: project.modelConfig,
       model,
       system: blueprintSystemPrompt(project.targetChapters),
-      user: blueprintUserPrompt(project),
+      user: withResearch(blueprintUserPrompt(project)),
       schema: buildBlueprintSchema(project.targetChapters),
       temperature: 0.3,
       maxTokens: maxTokensForBlueprint(project),
@@ -164,7 +176,7 @@ export async function generateBlueprint(
       config: project.modelConfig,
       model,
       system: blueprintCoreSystemPrompt(),
-      user: blueprintCoreUserPrompt(project),
+      user: withResearch(blueprintCoreUserPrompt(project)),
       schema: blueprintCoreSchema,
       temperature: 0.3,
       maxTokens: maxTokensForBlueprint(project),
@@ -186,7 +198,9 @@ export async function generateBlueprint(
         config: project.modelConfig,
         model,
         system: chapterBeatsBatchSystemPrompt(from, to, project.targetChapters),
-        user: chapterBeatsBatchUserPrompt({ project, core: core.data, previousBeats: beats.slice(-2), from, to }),
+        user: withResearch(
+          chapterBeatsBatchUserPrompt({ project, core: core.data, previousBeats: beats.slice(-2), from, to }),
+        ),
         schema: buildChapterBeatsBatchSchema(from, to),
         temperature: 0.3,
         maxTokens: maxTokensForBlueprint(project),

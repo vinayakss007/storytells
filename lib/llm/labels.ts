@@ -6,6 +6,7 @@ const STAGE_LABELS: Record<string, string> = {
   audit: 'Continuity audit',
   rewrite: 'Auto-fix rewrite',
   memory: 'Memory extraction',
+  research: 'Web research',
   inline: 'Inline edit',
   assistant: 'Assistant',
 };

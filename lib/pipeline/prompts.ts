@@ -252,7 +252,7 @@ function renderNextChapter(context: ChapterContext): string {
     .join('\n');
 }
 
-function writingContextParts(context: ChapterContext): string[] {
+function writingContextParts(context: ChapterContext, researchText = ''): string[] {
   const { project, chapter } = context;
   const parts: string[] = [];
   parts.push(`=== GLOBAL STORY BIBLE & STYLE GUIDELINES ===\n${renderStoryBible(context)}`);
@@ -261,6 +261,9 @@ function writingContextParts(context: ChapterContext): string[] {
   parts.push(`=== BOOK GUIDE (WHOLE-BOOK CHART) ===\n${renderBookGuide(context)}`);
   parts.push(`=== OPEN PLOT THREADS ===\n${renderThreads(context)}`);
   parts.push(`=== RELEVANT LORE ENTRIES ===\n${renderLore(context)}`);
+  if (researchText.trim()) {
+    parts.push(`=== WEB RESEARCH NOTES (real-world accuracy) ===\n${researchText.trim()}`);
+  }
   parts.push(`=== HOW THE ACTIVE CAST RELATES (stage these interactions) ===\n${renderInteractions(context)}`);
   parts.push(`=== INCIDENT SEEDS FROM LORE (dramatize at least one, but twist it) ===\n${renderIncidentSeeds(context)}`);
   parts.push(`=== NEXT CHAPTER ALREADY PLANNED (plant setups for it; do not resolve them) ===\n${renderNextChapter(context)}`);
@@ -282,9 +285,9 @@ function writingContextParts(context: ChapterContext): string[] {
   return parts;
 }
 
-export function writingUserPrompt(context: ChapterContext): string {
+export function writingUserPrompt(context: ChapterContext, researchText = ''): string {
   const { chapter } = context;
-  const parts = writingContextParts(context);
+  const parts = writingContextParts(context, researchText);
   parts.push(
     `Write the complete prose of Chapter ${chapter.number} now. Begin exactly where Chapter ${chapter.number - 1} ended. Output ONLY the chapter prose—no title, no heading, no notes.`,
   );
@@ -306,12 +309,17 @@ HARD REQUIREMENTS
 - Output ONLY the complete revised chapter prose—no title, no heading, no notes.`;
 }
 
-export function expansionUserPrompt(context: ChapterContext, prose: string, currentWords: number): string {
+export function expansionUserPrompt(
+  context: ChapterContext,
+  prose: string,
+  currentWords: number,
+  researchText = '',
+): string {
   const { project, chapter } = context;
   const target = project.wordsPerChapter;
   const max = Math.round(target * 1.1);
   return [
-    ...writingContextParts(context),
+    ...writingContextParts(context, researchText),
     `=== COMPLETE CURRENT DRAFT (${currentWords} words; target ${target} words) ===\n${prose}`,
     `=== LENGTH REVISION TASK ===\nRevise the complete draft above into the final Chapter ${chapter.number}. It must be at least ${target} words (target range ${target}–${max}). Keep every existing event and the ending hook. Deepen scenes with sensory detail, interiority, and dialogue. Output ONLY the complete revised chapter prose—no title, no heading, no notes.`,
   ].join('\n\n');

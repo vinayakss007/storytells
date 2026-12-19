@@ -8,7 +8,7 @@ import {
   updateChapter,
   type ChapterPatch,
 } from '@/lib/db/chapters';
-import { recordUsage } from '@/lib/db/jobs';
+import { appendJobEvent, recordUsage } from '@/lib/db/jobs';
 import { callJSON, callText, type LLMUsage } from '@/lib/llm';
 import { auditSchema, revisionSchema, type AuditParsed } from '@/lib/llm/schemas';
 import { demoAudit, demoRevision, generateDemoChapter } from '@/lib/llm/demo';
@@ -29,6 +29,7 @@ import {
 } from './prompts';
 import { buildChapterContext } from './context';
 import { ensurePreviousWorkReady } from './preflight';
+import { describeResearch, gatherChapterResearch, renderResearchNotes } from '@/lib/research/auto';
 import {
   allChaptersCompleted,
   captureMemoryState,
@@ -288,6 +289,22 @@ export async function runChapterPipeline(
       memoryStale: false,
     });
 
+    // ---- Stage 2: optional web research for real-world accuracy ----
+    // Best-effort: a search failure never blocks the chapter.
+    const researchNotes = await gatherChapterResearch({
+      project,
+      context,
+      chapterNumber,
+      jobId,
+      signal: options.signal,
+    });
+    const researchText = renderResearchNotes(researchNotes);
+    if (researchNotes.length > 0) {
+      const message = describeResearch(researchNotes);
+      emit({ type: 'status', stage: 'context', message, chapter: chapterNumber });
+      if (jobId) appendJobEvent(jobId, projectId, 'research', message);
+    }
+
     // ---- Stage 2: streaming prose generation ----
     emit({
       type: 'status',
@@ -330,7 +347,7 @@ export async function runChapterPipeline(
       config: project.modelConfig,
       model: writingModel,
       system: writingSystemPrompt(project, chapterNumber),
-      user: writingUserPrompt(context),
+      user: writingUserPrompt(context, researchText),
       temperature: writingTemperature(project.modelConfig),
       maxTokens: maxTokensForChapter(project),
       stage: 'writing',
@@ -384,7 +401,7 @@ export async function runChapterPipeline(
             config: project.modelConfig,
             model: writingModel,
             system: expansionSystemPrompt(project, chapterNumber),
-            user: expansionUserPrompt(context, currentProse, currentWords),
+            user: expansionUserPrompt(context, currentProse, currentWords, researchText),
             temperature: writingTemperature(project.modelConfig),
             maxTokens: maxTokensForChapter(project),
             stage: 'expand',
