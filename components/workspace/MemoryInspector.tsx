@@ -521,6 +521,86 @@ function MemoryTab({
 
             <details className="ctx-details">
               <summary>
+                <span>Cast interactions</span>
+                <span className="ctx-count">{context.interactions?.length ?? 0}</span>
+              </summary>
+              <div className="ctx-body">
+                {(context.interactions?.length ?? 0) === 0 ? (
+                  <p className="ctx-empty">No pairwise relationships among the active cast.</p>
+                ) : (
+                  context.interactions!.map((item, index) => (
+                    <div key={index} className="ctx-lore">
+                      <strong>
+                        {item.characters[0]} ↔ {item.characters[1]}
+                      </strong>
+                      <p>{item.relationship}</p>
+                    </div>
+                  ))
+                )}
+              </div>
+            </details>
+
+            <details className="ctx-details">
+              <summary>
+                <span>Incident seeds from lore</span>
+                <span className="ctx-count">{context.incidentSeeds?.length ?? 0}</span>
+              </summary>
+              <div className="ctx-body">
+                {(context.incidentSeeds?.length ?? 0) === 0 ? (
+                  <p className="ctx-empty">No lore entries are linked to this chapter yet.</p>
+                ) : (
+                  context.incidentSeeds!.map((seed, index) => (
+                    <div key={index} className="ctx-lore">
+                      <span className="ctx-lore-cat">{LORE_LABEL[seed.category] || seed.category}</span>
+                      <strong>{seed.title}</strong>
+                      <p>{seed.details}</p>
+                      {seed.relatedCharacters.length ? (
+                        <p className="ctx-help">Linked to {seed.relatedCharacters.join(', ')}</p>
+                      ) : null}
+                    </div>
+                  ))
+                )}
+              </div>
+            </details>
+
+            <details className="ctx-details">
+              <summary>
+                <span>Next chapter planned</span>
+                <span className="ctx-count">{context.nextChapter ? `Ch. ${context.nextChapter.number}` : 'final chapter'}</span>
+              </summary>
+              <div className="ctx-body">
+                {context.nextChapter ? (
+                  <>
+                    <p className="ctx-help">
+                      <strong>{context.nextChapter.title}</strong> · POV {context.nextChapter.povCharacter} ·{' '}
+                      {context.nextChapter.timelineMarker || 'no timeline marker'}
+                    </p>
+                    {context.nextChapter.beats.map((scene, index) => (
+                      <div key={index} className="ctx-lore">
+                        <span className="ctx-lore-cat">Scene {index + 1}</span>
+                        <p>
+                          <strong>Goal:</strong> {scene.goal}
+                        </p>
+                        <p>
+                          <strong>Conflict:</strong> {scene.conflict}
+                        </p>
+                        <p>
+                          <strong>Outcome:</strong> {scene.outcome}
+                        </p>
+                      </div>
+                    ))}
+                    <p className="ctx-help">
+                      <strong>Ending hook:</strong> {context.nextChapter.endingHook}
+                    </p>
+                  </>
+                ) : (
+                  <p className="ctx-empty">This is the final chapter - nothing to set up.</p>
+                )}
+              </div>
+            </details>
+
+            <details className="ctx-details">
+              <summary>
                 <span>
                   Previous chapter tail
                   {context.previousChapter.number ? ` · Ch. ${context.previousChapter.number}` : ''}

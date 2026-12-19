@@ -44,6 +44,14 @@ const INLINE_ACTIONS: Array<{ id: InlineAction; label: string; icon: typeof Spar
 
 const TONE_PRESETS = ['more suspenseful', 'darker', 'warmer', 'funnier', 'more literary', 'more urgent'];
 
+const ISSUE_LABEL: Record<string, string> = {
+  plot_hole: 'Plot hole',
+  character_knowledge: 'Character knowledge',
+  timeline: 'Timeline',
+  world_rule: 'World rule',
+  tone: 'Tone',
+};
+
 export function CenterEditor({
   project,
   projectId,
@@ -453,7 +461,10 @@ export function CenterEditor({
                     </div>
                   </div>
                   <div className="stream-bar-right">
-                    <span className="stream-words">{formatNumber(streaming.wordCount)} words</span>
+                    <span className="stream-words">
+                      {formatNumber(streaming.wordCount)} / {formatNumber(targetWords)} words ·{' '}
+                      {Math.min(100, Math.round((streaming.wordCount / targetWords) * 100))}%
+                    </span>
                     <button type="button" className="btn btn-secondary btn-sm" onClick={onCancelStream}>
                       <X size={14} aria-hidden /> Cancel
                     </button>
@@ -485,8 +496,27 @@ export function CenterEditor({
                 </div>
                 {streaming.audit ? (
                   <div className={cn('stream-audit', streaming.audit.passed ? 'passed' : 'review')}>
-                    {streaming.audit.passed ? 'Continuity audit passed.' : 'Audit flagged issues. A targeted rewrite is running.'}
-                    {streaming.audit.issues.length > 0 ? ` ${streaming.audit.issues.length} issue${streaming.audit.issues.length > 1 ? 's' : ''} flagged.` : ''}
+                    <div>
+                      {streaming.audit.passed ? 'Continuity audit passed.' : 'Audit flagged issues. A targeted rewrite is running.'}
+                      {streaming.audit.issues.length > 0
+                        ? ` ${streaming.audit.issues.length} issue${streaming.audit.issues.length > 1 ? 's' : ''} flagged.`
+                        : ''}
+                    </div>
+                    {streaming.audit.issues.length > 0 ? (
+                      <ul className="stream-audit-issues">
+                        {streaming.audit.issues.map((issue, index) => (
+                          <li key={index}>
+                            <div className="stream-audit-issue-head">
+                              <span className={cn('stream-audit-sev', issue.severity)}>{issue.severity}</span>
+                              <strong>{ISSUE_LABEL[issue.category] || issue.category}</strong>
+                            </div>
+                            <p>{issue.explanation}</p>
+                            {issue.quote ? <blockquote>“{issue.quote}”</blockquote> : null}
+                            {issue.suggested_fix ? <p className="stream-audit-fix">Suggested fix: {issue.suggested_fix}</p> : null}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
                   </div>
                 ) : null}
                 <div className="stream-prose manuscript-preview">

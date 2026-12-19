@@ -5,6 +5,7 @@ import Link from 'next/link';
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   BookOpen,
   CheckCircle2,
@@ -287,6 +288,9 @@ export default function TasksPage() {
             </button>
             <Link href="/new" className="btn btn-primary btn-sm">
               Start a new book <ArrowRight size={14} aria-hidden />
+            </Link>
+            <Link href="/" className="btn btn-ghost btn-sm">
+              <ArrowLeft size={14} aria-hidden /> Back to library
             </Link>
           </div>
         </section>

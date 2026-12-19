@@ -261,6 +261,29 @@ export interface ChapterContext {
     recentAdditions: Array<{ chapterNumber: number; title: string; additions: string[] }>;
     previousSeed: string;
   };
+  /** The next chapter's planned beat sheet, so this chapter can plant setups for it. */
+  nextChapter?: {
+    number: number;
+    title: string;
+    povCharacter: string;
+    timelineMarker: string;
+    beats: SceneBeat[];
+    threadsAdvanced: string[];
+    threadsResolved: string[];
+    endingHook: string;
+  } | null;
+  /** Pairwise relationships among the active cast, to stage interactions deliberately. */
+  interactions?: Array<{
+    characters: [string, string];
+    relationship: string;
+  }>;
+  /** Lore entries turned into possible incidents, with a nudge to twist them. */
+  incidentSeeds?: Array<{
+    title: string;
+    category: LoreCategory;
+    details: string;
+    relatedCharacters: string[];
+  }>;
   instructions?: string;
 }
 

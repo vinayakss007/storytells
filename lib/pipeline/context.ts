@@ -130,6 +130,56 @@ export function buildChapterContext(
       ? takeTailWords(previous.content, 600)
       : '';
 
+  // The next chapter is already planned, so this chapter can plant setups it pays off.
+  const next = chapterNumber < project.targetChapters ? getChapterByNumber(projectId, chapterNumber + 1) : null;
+  const nextBeatSheet = next?.beatSheet ?? null;
+  const nextChapter = nextBeatSheet
+    ? {
+        number: next!.chapterNumber,
+        title: nextBeatSheet.title,
+        povCharacter: nextBeatSheet.pov_character,
+        timelineMarker: nextBeatSheet.timeline_marker,
+        beats: nextBeatSheet.beats,
+        threadsAdvanced: nextBeatSheet.plot_threads_advanced,
+        threadsResolved: nextBeatSheet.plot_threads_resolved,
+        endingHook: nextBeatSheet.ending_hook,
+      }
+    : null;
+
+  // Pairwise relationships among the active cast, so the writer stages interactions deliberately.
+  const interactions: NonNullable<ChapterContext['interactions']> = [];
+  for (const character of activeCharacters) {
+    for (const relation of character.relationships || []) {
+      const target = activeCharacters.find((c) => c.name.trim().toLowerCase() === relation.name.trim().toLowerCase());
+      if (!target || target.id === character.id) continue;
+      const key = [character.name, target.name].sort().join('|');
+      if (interactions.some((item) => [item.characters[0], item.characters[1]].sort().join('|') === key)) continue;
+      interactions.push({ characters: [character.name, target.name], relationship: relation.relationship });
+    }
+  }
+
+  // Lore turned into incident seeds: entries that touch the active cast or the threads this chapter advances.
+  const activeNames = activeCharacters.map((c) => c.name);
+  const advancedThreads = chapter.beatSheet?.plot_threads_advanced || [];
+  const scoredLore = priorLore
+    .map((lore) => {
+      const haystack = `${lore.title} ${lore.details}`.toLowerCase();
+      const relatedCharacters = activeNames.filter((name) => name.length >= 4 && haystack.includes(name.toLowerCase()));
+      const threadHit = advancedThreads.some((thread) => haystack.includes(thread.toLowerCase()));
+      return { lore, relatedCharacters, score: relatedCharacters.length * 2 + (threadHit ? 3 : 0) };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 4);
+  const incidentSeeds = (scoredLore.length ? scoredLore : priorLore.slice(-3).map((lore) => ({ lore, relatedCharacters: [] }))).map(
+    ({ lore, relatedCharacters }) => ({
+      title: lore.title,
+      category: lore.category,
+      details: lore.details,
+      relatedCharacters,
+    }),
+  );
+
   // The book guide is derived on every call: no extra table and no extra LLM call.
   // Additions come only from the last 3 completed chapters; the seed comes from the previous chapter.
   const recentGuideAdditions = completedBefore
@@ -189,6 +239,9 @@ export function buildChapterContext(
       recentAdditions: recentGuideAdditions,
       previousSeed,
     },
+    nextChapter,
+    interactions,
+    incidentSeeds,
   };
 
   if (options.instructions && options.instructions.trim()) {

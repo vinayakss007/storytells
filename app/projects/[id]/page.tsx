@@ -1255,6 +1255,34 @@ export default function WorkspacePage() {
         </div>
       ) : null}
 
+      {!activeJob && latestJob && latestJob.status === 'failed' ? (
+        <div className="job-bar job-bar-failed" role="alert">
+          <div className="job-bar-main">
+            <span className="job-bar-icon">
+              <AlertTriangle size={15} aria-hidden />
+            </span>
+            <div className="job-bar-text">
+              <div className="job-bar-title-row">
+                <strong>Last background run failed</strong>
+                <StatusBadge status="failed" />
+                <span className="job-bar-owner">
+                  {latestJob.type === 'auto_write' ? 'Auto-Write Entire Novel' : 'Memory re-sync'}
+                </span>
+              </div>
+              <span className="job-bar-sub">
+                {latestJob.error || 'Open Tasks for the full event log.'}
+                {willAutoRetry ? ' · An automatic retry is queued.' : ''}
+              </span>
+            </div>
+          </div>
+          <div className="job-bar-controls">
+            <Link href="/tasks" className="btn btn-sm btn-bar">
+              Open Tasks
+            </Link>
+          </div>
+        </div>
+      ) : null}
+
       <div className="ws-body">
         {leftOpen || rightOpen ? (
           <div

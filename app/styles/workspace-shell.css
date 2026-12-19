@@ -128,6 +128,8 @@
   flex-wrap: wrap;
 }
 .job-bar-paused { background: linear-gradient(90deg, #f1ede4, #eae4d7); border-bottom-color: var(--line-strong); color: var(--ink-soft); }
+.job-bar-failed { background: linear-gradient(90deg, #f6e7e3, #f0ddd6); border-bottom-color: #d8b4a8; color: #6d2b1c; }
+.job-bar-failed .job-bar-icon { background: rgba(170, 60, 40, 0.14); color: #9c3a24; }
 .job-bar-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 250px; }
 .job-bar-icon { width: 28px; height: 28px; border-radius: 50%; background: rgba(154, 100, 20, 0.14); display: grid; place-items: center; color: #8b5a12; flex-shrink: 0; }
 .job-bar-paused .job-bar-icon { background: rgba(31, 58, 48, 0.1); color: var(--forest); }

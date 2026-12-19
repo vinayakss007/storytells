@@ -110,6 +110,14 @@
 .stream-audit { font-size: 0.78rem; line-height: 1.5; padding: 8px 11px; border-radius: 9px; border: 1px solid; }
 .stream-audit.passed { background: var(--success-bg); border-color: var(--success-line); color: #235a43; }
 .stream-audit.review { background: var(--amber-bg); border-color: var(--amber-line); color: #6d470d; }
+.stream-audit-issues { list-style: none; margin: 8px 0 0; padding: 8px 0 0; border-top: 1px dashed currentColor; display: grid; gap: 8px; }
+.stream-audit-issues li { display: grid; gap: 3px; }
+.stream-audit-issue-head { display: flex; align-items: center; gap: 6px; }
+.stream-audit-sev { text-transform: uppercase; font-size: 0.62rem; font-weight: 700; letter-spacing: 0.04em; padding: 1px 6px; border-radius: 999px; border: 1px solid currentColor; }
+.stream-audit-sev.critical { background: rgba(190, 60, 40, 0.12); }
+.stream-audit-issues p { margin: 0; }
+.stream-audit-issues blockquote { margin: 2px 0; padding: 2px 8px; border-left: 2px solid currentColor; font-style: italic; opacity: 0.85; }
+.stream-audit-fix { opacity: 0.8; }
 .stream-prose {
   flex: 1;
   min-height: 220px;
