@@ -106,6 +106,7 @@ worker queue) across restarts.
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run test:e2e` | End-to-end check; run it while the dev server is on port 3002 |
 | `npm run test:pipeline` | Background-job/preflight/controls check; run it while the dev server is on port 3002 |
+| `npm run test:durability` | Isolated job-lease, restart-recovery, shutdown, and research tests; no server needed |
 
 ---
 
@@ -417,4 +418,4 @@ SSE events on the write stream: `status`, `context`, `token`, `draft`, `audit`, 
 - The Demo writer is a deterministic fallback for exploring the product without keys; use a real LLM provider for full-length, publishable prose.
 - Cost estimates are based on a static pricing table and may differ from your provider's current rates.
 - Free reasoning models can take several minutes per stage. Background auto-write keeps running with no browser open; interactive chapter writes stream to the tab that started them.
-- Run `npm run test:e2e` while the dev server is running to check settings, all LLM provider routes against a local mock server, web research with live Wikipedia search, and the research → lore → chapter-context flow. Run `npm run test:pipeline` to check background auto-write, previous-work preflight repair, memory-failure recovery, task usage attribution, and Stop/restart controls. Use `npm run typecheck` and `npm run build` for the compile checks.
+- Run `npm run test:e2e` while the dev server is running to check settings, all LLM provider routes against a local mock server, web research with live Wikipedia search, and the research → lore → chapter-context flow. Run `npm run test:pipeline` to check background auto-write, previous-work preflight repair, memory-failure recovery, task usage attribution, and Stop/restart controls. Run `npm run test:durability` for the isolated job-lease, restart-recovery, graceful-shutdown, and research tests (no server needed). Use `npm run typecheck` and `npm run build` for the compile checks.

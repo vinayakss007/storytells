@@ -108,9 +108,14 @@ function recoverInterruptedWork(db: DatabaseSync, projectId?: string): void {
       `UPDATE projects SET status = 'paused', updated_at = ?
        WHERE status = 'writing'
          AND NOT EXISTS (
-           SELECT 1 FROM jobs j WHERE j.project_id = projects.id AND j.status IN ('running', 'paused')
+           SELECT 1 FROM jobs j
+           WHERE j.project_id = projects.id
+             AND (
+               j.status = 'running'
+               OR (j.status = 'paused' AND j.heartbeat_at IS NOT NULL AND j.heartbeat_at >= ?)
+             )
          )`,
-    ).run(now);
+    ).run(now, staleBefore);
   }
 
   const rows = (

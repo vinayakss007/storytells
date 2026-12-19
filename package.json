@@ -9,7 +9,9 @@
     "start": "next start -H 0.0.0.0 -p 3002",
     "worker": "tsx worker.ts",
     "typecheck": "tsc --noEmit",
+    "test:durability": "node --import tsx --test tests/durability.test.ts",
     "test:e2e": "node scripts/e2e.mjs",
+    "report:tokens": "node scripts/token-report.mjs",
     "test:pipeline": "node scripts/e2e-pipeline.mjs"
   },
   "dependencies": {
