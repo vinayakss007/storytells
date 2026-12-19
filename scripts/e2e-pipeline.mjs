@@ -295,6 +295,50 @@ const mock = http.createServer((req, res) => {
           ? auditDelayMs
           : 0;
       setTimeout(() => {
+        // A model that answers through a tool call: plain requests are rejected
+        // the way the live gateway does, while the forced final_answer tool is
+        // accepted and carries the blueprint JSON in its arguments.
+        if (parsed?.model === 'mock-toolcall-model') {
+          if (!Array.isArray(parsed.tools) || parsed.tools.length === 0) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: { message: 'Toolcall requires a nonstreaming request with function tools enabled.' },
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'chatcmpl-tool',
+              object: 'chat.completion',
+              model: parsed.model,
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'call_1',
+                        type: 'function',
+                        function: {
+                          name: 'final_answer',
+                          arguments: JSON.stringify({ answer: JSON.stringify(blueprintPayload) }),
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 100 },
+            }),
+          );
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -531,6 +575,24 @@ try {
     'each beat batch is reported in the task log',
     t5BatchEvents.length === 2 && /1-5/.test(t5BatchEvents[0].message) && /6-10/.test(t5BatchEvents[1].message),
     t5BatchEvents.map((e) => e.message).join(' | '),
+  );
+
+  // ---- Test 6: a model that answers through a tool call is salvaged ----
+  const toolConfig = { ...customConfig, blueprintModel: 'mock-toolcall-model' };
+  const t6 = await createProject('Verify Tool-Call Fallback', toolConfig);
+  const start6 = await api('POST', `/api/projects/${t6}/auto-write`, {});
+  check('tool-call fallback auto-write starts', start6.status === 202);
+  const job6 = await waitJob(t6, { timeoutMs: 60000 });
+  check(
+    'tool-call fallback completes the book',
+    job6.status === 'completed' && job6.progress === 100,
+    `status=${job6.status} error=${job6.error}`,
+  );
+  const t6Chapters = chapterRows(t6);
+  check(
+    'chapters from the tool-call answer are created and completed',
+    t6Chapters.length === 2 && t6Chapters.every((c) => c.status === 'completed'),
+    JSON.stringify(t6Chapters),
   );
 } catch (error) {
   failures.push(`Unhandled test error: ${error.message}`);

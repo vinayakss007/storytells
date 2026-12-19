@@ -173,6 +173,28 @@ function joinText(content: unknown): string {
   return '';
 }
 
+/** Read the answer when a model returns it through a tool call instead of message content. */
+function joinToolAnswer(toolCalls: unknown): string {
+  if (!Array.isArray(toolCalls)) return '';
+  return toolCalls
+    .map((call: any) => {
+      const args = call?.function?.arguments;
+      if (typeof args !== 'string' || !args.trim()) return '';
+      try {
+        const parsed = JSON.parse(args);
+        if (parsed && typeof parsed === 'object' && 'answer' in parsed) {
+          const answer = (parsed as { answer: unknown }).answer;
+          return typeof answer === 'string' ? answer : JSON.stringify(answer);
+        }
+        return typeof parsed === 'string' ? parsed : JSON.stringify(parsed);
+      } catch {
+        return args;
+      }
+    })
+    .filter(Boolean)
+    .join('\n');
+}
+
 async function readLines(
   body: ReadableStream<Uint8Array> | null,
   onLine: (line: string) => void,
@@ -216,7 +238,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
   const base = await resolveBaseUrl(request.config);
   if (!base) throw new LLMError(`${providerLabel} needs a base URL. Add it on the Settings page.`, { code: 'config' });
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
-  const wantsStream = request.stream && Boolean(request.onToken);
+  let streamMode = request.stream && Boolean(request.onToken);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (key) headers.Authorization = `Bearer ${key}`;
 
@@ -233,9 +255,10 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
   let budgetRejections = 0;
   let reasoningRetries = 0;
   let reasoningExhausted = false;
-  // Some reasoning models emit a tool call even when no tools were defined, and
-  // gateways reject that response. Ask the model not to call tools on the retry.
-  let toolChoiceNone = false;
+  // Some reasoning models answer with a tool call even when no tools were
+  // defined, and gateways reject that. Retry with one forced answer tool and
+  // read the answer from its arguments.
+  let toolMode: 'plain' | 'forced' = 'plain';
   let totalInput = 0;
   let totalOutput = 0;
 
@@ -288,11 +311,25 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
       messages,
       temperature: request.temperature,
       max_tokens: maxTokens,
-      stream: wantsStream,
-      ...(toolChoiceNone ? { tool_choice: 'none' } : {}),
+      stream: streamMode,
+      ...(toolMode === 'forced'
+        ? {
+            tools: [
+              {
+                type: 'function',
+                function: {
+                  name: 'final_answer',
+                  description: 'Return the complete final answer. The arguments must be the answer JSON.',
+                  parameters: { type: 'object', additionalProperties: true },
+                },
+              },
+            ],
+            tool_choice: { type: 'function', function: { name: 'final_answer' } },
+          }
+        : {}),
     });
 
-    if (!wantsStream) {
+    if (!streamMode) {
       let raw: RawResponse;
       try {
         raw = await postJsonWithLongTimeout(url, headers, requestBody, request.signal);
@@ -305,9 +342,9 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
       }
       if (raw.status < 200 || raw.status >= 300) {
         if (shrinkBudget(raw.status)) continue;
-        if (raw.status === 400 && !toolChoiceNone && /tool ?call|function tools/i.test(raw.text)) {
-          toolChoiceNone = true;
-          console.warn(`[llm] ${providerLabel} rejected a tool call emitted without tools; retrying with tool_choice=none.`);
+        if (raw.status === 400 && toolMode === 'plain' && /tool ?call|function tools/i.test(raw.text)) {
+          toolMode = 'forced';
+          console.warn(`[llm] ${providerLabel} rejected a tool call emitted without tools; retrying with a forced final_answer tool.`);
           continue;
         }
         throw await readResponseError(
@@ -326,7 +363,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
         });
       }
       const choice = json?.choices?.[0];
-      const text = joinText(choice?.message?.content ?? '');
+      const text = joinText(choice?.message?.content ?? '') || joinToolAnswer(choice?.message?.tool_calls);
       const finishReason = String(choice?.finish_reason || '');
       const reasoning = joinText(choice?.message?.reasoning ?? choice?.message?.reasoning_content ?? '');
       totalInput += Number(json?.usage?.prompt_tokens ?? estimatedInput);
@@ -370,11 +407,13 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
         }
         continue;
       }
-      if (response.status === 400 && !toolChoiceNone) {
+      if (response.status === 400 && toolMode === 'plain') {
         const text = await response.text().catch(() => '');
         if (/tool ?call|function tools/i.test(text)) {
-          toolChoiceNone = true;
-          console.warn(`[llm] ${providerLabel} rejected a tool call emitted without tools; retrying with tool_choice=none.`);
+          toolMode = 'forced';
+          // The provider only accepts tool calls on non-streaming requests.
+          streamMode = false;
+          console.warn(`[llm] ${providerLabel} rejected a tool call emitted without tools; retrying non-streamed with a forced final_answer tool.`);
           continue;
         }
         throw await readResponseError(
