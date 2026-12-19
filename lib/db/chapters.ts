@@ -338,7 +338,12 @@ export function getVersion(id: string): ChapterVersion | null {
   return row ? rowToVersion(row) : null;
 }
 
-export function createChapterVersion(chapterId: string, label: string, contentOverride?: string): ChapterVersion | null {
+export function createChapterVersion(
+  chapterId: string,
+  label: string,
+  contentOverride?: string,
+  active = true,
+): ChapterVersion | null {
   const db = getDb();
   const chapter = getChapterById(chapterId);
   if (!chapter) return null;
@@ -348,11 +353,11 @@ export function createChapterVersion(chapterId: string, label: string, contentOv
     .prepare('SELECT COALESCE(MAX(version_number), 0) AS max_version FROM chapter_versions WHERE chapter_id = ?')
     .get(chapterId) as { max_version: number } | undefined;
   const nextVersion = Number(maxRow?.max_version || 0) + 1;
-  db.prepare('UPDATE chapter_versions SET is_active = 0 WHERE chapter_id = ?').run(chapterId);
+  if (active) db.prepare('UPDATE chapter_versions SET is_active = 0 WHERE chapter_id = ?').run(chapterId);
   const id = randomUUID();
   db.prepare(
     `INSERT INTO chapter_versions (id, chapter_id, project_id, chapter_number, version_number, content, word_count, label, is_active, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     chapterId,
@@ -362,6 +367,7 @@ export function createChapterVersion(chapterId: string, label: string, contentOv
     content,
     countWords(content),
     label,
+    active ? 1 : 0,
     nowIso(),
   );
   return getVersion(id);

@@ -306,8 +306,8 @@ export default function TasksPage() {
               </strong>
               <span>
                 {worker?.online
-                  ? `Supervisor is running in the server process${worker.pid ? ` (PID ${worker.pid})` : ''}. Jobs keep running when no browser is open and resume after a restart.`
-                  : 'The supervisor heartbeat is stale. It will restart automatically when the server or a page request wakes the worker.'}
+                  ? `Background worker${worker.pid ? ` (PID ${worker.pid})` : ''} is processing the queue. Jobs keep running when no browser is open and resume after a restart.`
+                  : 'The worker heartbeat is stale. It restarts automatically with the server, or run `npm run worker` for always-on background writing.'}
               </span>
             </div>
           </div>

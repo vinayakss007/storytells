@@ -254,7 +254,7 @@ SQLite foreign keys are enabled and use `ON DELETE CASCADE` from projects.
 
 ## Background jobs
 
-`lib/jobs/runner.ts` is an in-process job runner stored on `globalThis`, backed by the persisted `jobs` table. Only one job can be active per project (enforced by a unique partial index). Jobs yield between chapters so API responses and UI controls stay responsive.
+`lib/jobs/runner.ts` is a background job runner stored on `globalThis`, backed by the persisted `jobs` table and a heartbeat lease. It runs inside the web server by default, or as the dedicated `npm run worker` process. Only one job can be active per project (enforced by a unique partial index), and only one worker can own a job at a time. Jobs yield between chapters so API responses and UI controls stay responsive.
 
 - **Auto-Write Entire Novel** starts with the planning phase when the project does not have a complete blueprint: it builds the blueprint (Stage 1), approves it automatically, then loops Stages 2 → 3 → 4 from the next unwritten chapter to the finale. Planning failures are retried up to three times inside the job. If a chapter fails, it is retried up to three times with a short pause before the job is marked failed.
 - **Pause** takes effect after the current step finishes. Pause turns autopilot off so the supervisor does not resume the job.

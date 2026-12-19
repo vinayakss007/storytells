@@ -1,0 +1,11 @@
+.git
+.next
+node_modules
+data
+cache
+storyloom-app-source.zip
+*.tsbuildinfo
+next-env.d.ts
+*.log
+.env*
+!.env.example

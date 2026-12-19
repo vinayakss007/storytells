@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { getDb, nowIso } from '@/lib/db/index';
+import { getDb, nowIso, recoverProjectInterruptedChapters } from '@/lib/db/index';
 import { getProject, setProjectStatus } from '@/lib/db/projects';
 import { getStoryBible } from '@/lib/db/story';
 import type { ProjectStatus } from '@/lib/types';
@@ -12,9 +12,11 @@ import {
 } from '@/lib/db/chapters';
 import {
   appendJobEvent,
+  claimJob,
   getJob,
   getNextRunningJob,
   heartbeatJob,
+  pauseRunningJobsForWorker,
   updateJob,
   writeWorkerHeartbeat,
 } from '@/lib/db/jobs';
@@ -24,9 +26,20 @@ import { allChaptersCompleted, replayMemoryRange, restoreMemoryState } from '@/l
 import { approveBlueprint, generateBlueprint } from '@/lib/pipeline/blueprint';
 import type { Job } from '@/lib/types';
 
-const WORKER_TICK_MS = 10_000;
+const WORKER_TICK_MS = 5_000;
 const AUTO_RETRY_COOLDOWN_MS = 30_000;
 const MAX_AUTO_RETRIES = 5;
+
+/**
+ * The inline worker is enabled by default so `npm run dev` / `npm run start` works
+ * on its own. For an always-on deployment run the web server with
+ * STORYLOOM_INLINE_WORKER=0 and run the dedicated `npm run worker` process instead.
+ * Build-time prerendering never starts a worker.
+ */
+function inlineWorkerEnabled(): boolean {
+  if (process.env.NEXT_PHASE === 'phase-production-build') return false;
+  return process.env.STORYLOOM_ROLE === 'worker' || process.env.STORYLOOM_INLINE_WORKER !== '0';
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -69,6 +82,8 @@ export class JobRunner {
   private controllers = new Map<string, AbortController>();
   private supervisorTimer: ReturnType<typeof setInterval> | null = null;
   private maintaining = false;
+  private shuttingDown = false;
+  private readonly enabled = inlineWorkerEnabled();
   private readonly workerId = `${process.pid}-${randomUUID().slice(0, 8)}`;
   private readonly startedAt = nowIso();
 
@@ -93,9 +108,48 @@ export class JobRunner {
     this.maintainJobs();
   }
 
-  /** Start the supervisor loop once per server process. */
+  /**
+   * Graceful shutdown: pause this worker's running jobs, clear their lease so another
+   * or restarted worker resumes immediately, and abort in-flight model calls. The
+   * pipeline rolls back its current chapter as it unwinds; the draft is preserved too.
+   */
+  shutdown(): void {
+    if (this.shuttingDown) return;
+    this.shuttingDown = true;
+    if (this.supervisorTimer) {
+      clearInterval(this.supervisorTimer);
+      this.supervisorTimer = null;
+    }
+    try {
+      const projects = pauseRunningJobsForWorker(this.workerId);
+      for (const projectId of projects) {
+        if (!allChaptersCompleted(projectId)) setProjectStatus(projectId, 'paused');
+      }
+    } catch (error) {
+      console.error('[jobs] graceful shutdown could not pause active jobs:', error);
+    }
+    for (const controller of this.controllers.values()) controller.abort();
+  }
+
+  private installShutdownHandlers(): void {
+    if (globalThis.__storyloomShutdownHooked) return;
+    globalThis.__storyloomShutdownHooked = true;
+    const onSignal = () => this.shutdown();
+    process.once('SIGTERM', onSignal);
+    process.once('SIGINT', onSignal);
+  }
+
+  /** Start the supervisor loop once per server/worker process. */
   startSupervisor(): void {
+    if (!this.enabled) {
+      if (!this.shuttingDown && process.env.STORYLOOM_ROLE !== 'worker' && !globalThis.__storyloomInlineNoticeShown) {
+        globalThis.__storyloomInlineNoticeShown = true;
+        console.log('[jobs] inline worker disabled; run `npm run worker` to process jobs.');
+      }
+      return;
+    }
     if (this.supervisorTimer) return;
+    this.installShutdownHandlers();
     console.log(`[jobs] background supervisor started (worker ${this.workerId}, pid ${process.pid}).`);
     this.tick();
     this.supervisorTimer = setInterval(() => this.tick(), WORKER_TICK_MS);
@@ -110,21 +164,26 @@ export class JobRunner {
    * Explicit Pause and Stop set auto_resume = 0, so the supervisor never overrides the user.
    */
   private maintainJobs(): void {
-    if (this.maintaining) return;
+    if (this.maintaining || !this.enabled || this.shuttingDown) return;
     this.maintaining = true;
     try {
       const db = getDb();
 
-      const running = db.prepare(`SELECT id, project_id, type FROM jobs WHERE status = 'running'`).all() as unknown as Array<{
-        id: string;
-        project_id: string;
-        type: string;
-      }>;
+      const running = db
+        .prepare(`SELECT id, project_id, worker_id FROM jobs WHERE status = 'running'`)
+        .all() as unknown as Array<{ id: string; project_id: string; worker_id: string | null }>;
       for (const row of running) {
-        if (!this.activeProjects.has(row.project_id)) {
-          appendJobEvent(row.id, row.project_id, 'recovered', 'Background supervisor re-attached a worker to this running task.');
-          this.schedule(row.project_id);
+        if (this.activeProjects.has(row.project_id)) continue;
+        // Claiming is the cross-process lock: another live worker keeps its lease,
+        // while a stale lease from a crashed process can be taken over here.
+        if (!claimJob(row.id, this.workerId)) continue;
+        if (row.worker_id && row.worker_id !== this.workerId) {
+          // The previous worker vanished mid-chapter. Preserve any interrupted draft
+          // and reset the chapter before this worker resumes the job.
+          recoverProjectInterruptedChapters(row.project_id);
         }
+        appendJobEvent(row.id, row.project_id, 'recovered', 'Background supervisor re-attached a worker to this running task.');
+        this.schedule(row.project_id);
       }
 
       const paused = db
@@ -132,7 +191,8 @@ export class JobRunner {
         .all() as unknown as Array<{ id: string; project_id: string }>;
       for (const row of paused) {
         if (this.activeProjects.has(row.project_id)) continue;
-        updateJob(row.id, { status: 'running' });
+        // Nothing is executing a paused job, so drop any old lease and resume right away.
+        updateJob(row.id, { status: 'running', workerId: null, heartbeatAt: null });
         appendJobEvent(row.id, row.project_id, 'auto_resumed', 'Resumed automatically by the background supervisor after a server restart.');
         this.schedule(row.project_id);
       }
@@ -169,6 +229,9 @@ export class JobRunner {
           error: null,
           finishedAt: null,
           phase: 'queued',
+          // The failed execution ended, so the old heartbeat is not a live lease.
+          workerId: null,
+          heartbeatAt: null,
         });
         appendJobEvent(
           row.id,
@@ -186,6 +249,7 @@ export class JobRunner {
   }
 
   schedule(projectId: string): void {
+    if (!this.enabled || this.shuttingDown) return;
     if (this.activeProjects.has(projectId)) return;
     this.activeProjects.add(projectId);
     void this.drain(projectId).catch((error) => {
@@ -201,15 +265,29 @@ export class JobRunner {
       // Paused or stopped jobs are skipped; resuming sets them back to "running" and re-schedules.
       // eslint-disable-next-line no-constant-condition
       while (true) {
+        if (this.shuttingDown) break;
         const job = getNextRunningJob(projectId);
         if (!job) break;
+        // Claim atomically before executing so two processes can never write the same
+        // project at once. If another live worker owns the lease, retry on a later tick.
+        const previousWorker = job.workerId;
+        if (!claimJob(job.id, this.workerId)) break;
+        if (previousWorker && previousWorker !== this.workerId) {
+          recoverProjectInterruptedChapters(projectId);
+        }
         await this.execute(job);
       }
     } finally {
       this.activeProjects.delete(projectId);
       // If a job was scheduled in the narrow window before deletion, pick it up.
-      const pending = getNextRunningJob(projectId);
-      if (pending) setTimeout(() => this.schedule(projectId), 0);
+      // Claim first: a job owned by another live worker must wait for the next
+      // supervisor tick instead of spinning in a tight re-schedule loop.
+      if (!this.shuttingDown && this.enabled) {
+        const pending = getNextRunningJob(projectId);
+        if (pending && claimJob(pending.id, this.workerId)) {
+          setTimeout(() => this.schedule(projectId), 0);
+        }
+      }
     }
   }
 
@@ -232,10 +310,18 @@ export class JobRunner {
       }
     } catch (error) {
       const latest = getJob(job.id);
+      if (latest?.status === 'paused') {
+        // Graceful shutdown or Pause interrupted this step; leave it resumable.
+        if (job.type === 'auto_write') {
+          if (allChaptersCompleted(job.projectId)) this.markAutoWriteComplete(job);
+          else setProjectStatus(job.projectId, 'paused');
+        }
+        return;
+      }
       const wasStopped = latest?.status === 'stopped' || (error as Error)?.name === 'AbortError';
       if (wasStopped) {
         // Stop was requested. The pipeline has already restored a consistent chapter state.
-        if (latest && latest.status !== 'stopped' && latest.status !== 'failed') {
+        if (latest && latest.status !== 'stopped' && latest.status !== 'failed' && latest.status !== 'completed') {
           updateJob(job.id, { status: 'stopped', autoResume: false, finishedAt: nowIso(), phase: 'stopped' });
         }
         if (job.type === 'auto_write') {
@@ -256,6 +342,19 @@ export class JobRunner {
     } finally {
       clearInterval(heartbeat);
     }
+  }
+
+  /**
+   * Stop may be clicked in the web process while the dedicated worker is handling
+   * the job. Poll the persisted status so an in-flight model call is aborted there too.
+   */
+  private watchForRemoteStop(jobId: string, controller: AbortController): ReturnType<typeof setInterval> {
+    const timer = setInterval(() => {
+      const latest = getJob(jobId);
+      if (!latest || latest.status === 'stopped' || latest.status === 'failed') controller.abort();
+    }, 5_000);
+    timer.unref?.();
+    return timer;
   }
 
   private markAutoWriteComplete(job: Job): void {
@@ -288,6 +387,7 @@ export class JobRunner {
     setProjectStatus(projectId, 'writing');
     const controller = new AbortController();
     this.controllers.set(job.id, controller);
+    const stopWatcher = this.watchForRemoteStop(job.id, controller);
 
     try {
       // ---- Planning phase: build and approve the blueprint in the background ----
@@ -412,6 +512,7 @@ export class JobRunner {
         await yieldToEventLoop();
       }
     } finally {
+      clearInterval(stopWatcher);
       this.controllers.delete(job.id);
     }
   }
@@ -536,6 +637,7 @@ export class JobRunner {
 
     const controller = new AbortController();
     this.controllers.set(job.id, controller);
+    const stopWatcher = this.watchForRemoteStop(job.id, controller);
 
     // Prefer the snapshot captured before the first stale chapter. Older or
     // migrated data without one falls back to the previous chapter's saved state.
@@ -579,6 +681,7 @@ export class JobRunner {
         },
       });
     } finally {
+      clearInterval(stopWatcher);
       this.controllers.delete(job.id);
     }
 
@@ -608,6 +711,10 @@ export class JobRunner {
 declare global {
   // eslint-disable-next-line no-var
   var __storyloomRunner: JobRunner | undefined;
+  // eslint-disable-next-line no-var
+  var __storyloomShutdownHooked: boolean | undefined;
+  // eslint-disable-next-line no-var
+  var __storyloomInlineNoticeShown: boolean | undefined;
 }
 
 export function getJobRunner(): JobRunner {

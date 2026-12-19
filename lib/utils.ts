@@ -1,5 +1,8 @@
 // Small helpers shared by server and client code. Keep this file free of Node-only imports.
 
+/** Label of a chapter version saved when a write was interrupted before finalizing. */
+export const INTERRUPTED_DRAFT_LABEL = 'Interrupted draft';
+
 export function cn(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(' ');
 }

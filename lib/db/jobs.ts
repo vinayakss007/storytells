@@ -1,4 +1,4 @@
-import { getDb, nowIso, transaction } from './index';
+import { getDb, nowIso, transaction, WORKER_LEASE_MS } from './index';
 import type {
   Job,
   JobEvent,
@@ -216,12 +216,51 @@ export function updateJob(
 /** Lightweight liveness marker written while a job is actively executing. */
 export function heartbeatJob(id: string, workerId: string): void {
   try {
+    // Keep the lease alive while a paused job is still finishing its current model call.
+    // This prevents another process from claiming the job while this worker is winding down.
     getDb()
-      .prepare('UPDATE jobs SET heartbeat_at = ?, worker_id = ? WHERE id = ? AND status = ?')
-      .run(nowIso(), workerId, id, 'running');
+      .prepare(`UPDATE jobs SET heartbeat_at = ?, worker_id = ? WHERE id = ? AND status IN ('running', 'paused')`)
+      .run(nowIso(), workerId, id);
   } catch {
     // Heartbeat failures must never crash the runner.
   }
+}
+
+/**
+ * Atomically take ownership of a running job. A job is claimable when it has no owner,
+ * the same worker already owns it, or the previous owner's heartbeat is stale. The
+ * conditional UPDATE is the cross-process lock that keeps web and worker processes
+ * from writing the same project twice.
+ */
+export function claimJob(jobId: string, workerId: string): boolean {
+  const now = nowIso();
+  const staleBefore = new Date(Date.now() - WORKER_LEASE_MS).toISOString();
+  const result = getDb()
+    .prepare(
+      `UPDATE jobs SET worker_id = ?, heartbeat_at = ?, updated_at = ?, last_progress_at = ?
+       WHERE id = ? AND status = 'running'
+         AND (worker_id IS NULL OR worker_id = ? OR heartbeat_at IS NULL OR heartbeat_at < ?)`,
+    )
+    .run(workerId, now, now, now, jobId, workerId, staleBefore);
+  return Number(result.changes) > 0;
+}
+
+/**
+ * Graceful-shutdown hook: pause every job this worker owns and clear its lease so a
+ * restarted worker can resume immediately instead of waiting for the lease to expire.
+ * Returns the affected project IDs.
+ */
+export function pauseRunningJobsForWorker(workerId: string): string[] {
+  const db = getDb();
+  const now = nowIso();
+  const projects = db
+    .prepare(`SELECT DISTINCT project_id FROM jobs WHERE worker_id = ? AND status = 'running'`)
+    .all(workerId) as unknown as Array<{ project_id: string }>;
+  db.prepare(
+    `UPDATE jobs SET status = 'paused', heartbeat_at = NULL, updated_at = ?, last_progress_at = ?
+     WHERE worker_id = ? AND status = 'running'`,
+  ).run(now, now, workerId);
+  return projects.map((row) => row.project_id);
 }
 
 export function appendJobEvent(jobId: string, projectId: string, type: string, message: string): void {

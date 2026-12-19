@@ -1,0 +1,32 @@
+# Always-on Storyloom deployment: web UI plus a dedicated background worker.
+#
+#   docker compose up -d --build
+#
+# The worker keeps writing chapters across web restarts and redeploys. Both
+# services share one SQLite database on the named volume.
+services:
+  web:
+    build: .
+    command: npm run start
+    ports:
+      - "3002:3002"
+    environment:
+      DATABASE_PATH: /app/data/storyloom.db
+      # Only the worker process runs jobs in this deployment.
+      STORYLOOM_INLINE_WORKER: "0"
+    volumes:
+      - storyloom-data:/app/data
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: npm run worker
+    environment:
+      DATABASE_PATH: /app/data/storyloom.db
+      STORYLOOM_ROLE: worker
+    volumes:
+      - storyloom-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  storyloom-data:

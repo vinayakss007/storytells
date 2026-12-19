@@ -1,5 +1,6 @@
 import { getProject, setProjectStatus, type CreateProjectInput } from '@/lib/db/projects';
 import {
+  createChapterVersion,
   getChapterById,
   getChapterByNumber,
   getNextIncompleteChapter,
@@ -11,7 +12,7 @@ import { recordUsage } from '@/lib/db/jobs';
 import { callJSON, callText, type LLMUsage } from '@/lib/llm';
 import { auditSchema, revisionSchema, type AuditParsed } from '@/lib/llm/schemas';
 import { demoAudit, demoRevision, generateDemoChapter } from '@/lib/llm/demo';
-import { normalizeChapterProse, wordCount as countWords } from '@/lib/utils';
+import { INTERRUPTED_DRAFT_LABEL, normalizeChapterProse, wordCount as countWords } from '@/lib/utils';
 import {
   auditSystemPrompt,
   auditUserPrompt,
@@ -310,6 +311,21 @@ export async function runChapterPipeline(
     };
 
     const streamToClient = Boolean(options.onEvent);
+    // Persist streamed prose periodically so closing the tab mid-write does not lose it.
+    // The interrupted-draft recovery below turns this into a restorable version.
+    let streamedText = '';
+    let lastCheckpointAt = 0;
+    const checkpointStream = (text: string) => {
+      streamedText += text;
+      const now = Date.now();
+      if (now - lastCheckpointAt < 2_000) return;
+      lastCheckpointAt = now;
+      try {
+        updateChapter(chapter.id, { content: streamedText, wordCount: countWords(streamedText) });
+      } catch (error) {
+        console.error('[pipeline] stream checkpoint failed:', error);
+      }
+    };
     const writingResult = await callText({
       config: project.modelConfig,
       model: writingModel,
@@ -321,6 +337,7 @@ export async function runChapterPipeline(
       stream: streamToClient,
       onToken: streamToClient
         ? (text) => {
+            checkpointStream(text);
             emit({ type: 'token', text });
           }
         : undefined,
@@ -564,6 +581,16 @@ export async function runChapterPipeline(
         }
       } else {
         restoreMemoryState(projectId, initialState);
+        // Keep the interrupted draft (Stop during audit/memory, tab closed mid-stream,
+        // or a crash) as a restorable version instead of discarding the prose.
+        const interrupted = getChapterById(chapter.id);
+        if (interrupted?.content.trim()) {
+          try {
+            createChapterVersion(chapter.id, INTERRUPTED_DRAFT_LABEL, undefined, false);
+          } catch (versionError) {
+            console.error('[pipeline] could not preserve interrupted draft:', versionError);
+          }
+        }
         updateChapter(chapter.id, {
           status: 'planned',
           content: '',

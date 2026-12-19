@@ -11,6 +11,7 @@ import {
 import { touchProject } from '@/lib/db/projects';
 import { startResyncJob } from '@/lib/jobs/service';
 import { getCurrentActor } from '@/lib/auth';
+import { INTERRUPTED_DRAFT_LABEL } from '@/lib/utils';
 import type { Job } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -32,7 +33,19 @@ export async function POST(_request: Request, { params }: Params): Promise<Respo
       throw new ApiError(404, 'Version not found for this chapter.');
     }
     if (chapter.status !== 'completed') {
-      throw new ApiError(409, 'Versions can only be restored on completed chapters.');
+      // An interrupted draft has no committed memory to re-sync, so it can go back
+      // into the editor of an unwritten chapter as-is.
+      if (chapter.status !== 'planned' || version.label !== INTERRUPTED_DRAFT_LABEL) {
+        throw new ApiError(409, 'Versions can only be restored on completed chapters.');
+      }
+      updateChapter(chapter.id, { content: version.content, wordCount: version.wordCount });
+      touchProject(id);
+      return jsonOk({
+        chapter: getChapterDetail(id, chapterNumber),
+        job: null,
+        warning: 'Interrupted draft restored into the editor. It has not been audited yet; continue writing when ready.',
+        unchanged: false,
+      });
     }
     if (chapter.content === version.content) {
       return jsonOk({ chapter: getChapterDetail(id, chapterNumber), job: null, warning: null, unchanged: true });

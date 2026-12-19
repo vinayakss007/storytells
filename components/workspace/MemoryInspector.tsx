@@ -1180,8 +1180,9 @@ function HistoryTab({
           {versions.length > 0 ? <span className="ctx-count">{versions.length}</span> : null}
         </div>
         <p className="inspector-note">
-          Each generated chapter, regeneration, manual save, and restore is archived. Restoring a version re-syncs memory for
-          this chapter and everything after it.
+          Each generated chapter, regeneration, manual save, and restore is archived. Interrupted drafts are kept when a
+          write is stopped or the server restarts. Restoring a completed chapter&apos;s version re-syncs memory for this
+          chapter and everything after it.
         </p>
 
         {versions.length === 0 ? (
