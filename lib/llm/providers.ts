@@ -233,6 +233,12 @@ function messagesToText(messages: ProviderMessage[]): string {
 // OpenAI-compatible (OpenAI + custom)
 // ---------------------------------------------------------------------------
 
+// Reasoning models can spend an entire output budget on hidden reasoning and return
+// nothing. Remember the budget that last produced a real answer for each provider:model,
+// so later calls start there instead of re-burning small budgets on every attempt.
+// A larger max_tokens cap costs nothing by itself - providers bill generated tokens only.
+const reasoningBudgetFloor = new Map<string, number>();
+
 async function callOpenAICompatible(request: ProviderRequest, providerLabel: string): Promise<ProviderResponse> {
   const key = await requireApiKey(request.config);
   const base = await resolveBaseUrl(request.config);
@@ -248,7 +254,8 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
   const estimatedInput = estimateTokens(messagesToText(request.messages));
   const budgetCap = Math.max(request.maxTokens, outputBudget(request.config) - estimatedInput);
   let maxBudget = Math.min(MAX_OUTPUT_TOKENS, budgetCap);
-  let maxTokens = request.maxTokens;
+  const budgetKey = `${request.config.provider}:${request.model}`;
+  let maxTokens = Math.min(maxBudget, Math.max(request.maxTokens, reasoningBudgetFloor.get(budgetKey) ?? 0));
   // Last budget the provider accepted over HTTP, used to bisect when a larger
   // request is rejected (usually because prompt + output no longer fit).
   let acceptedBudget = request.maxTokens;
@@ -380,6 +387,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
           retryable: true,
         });
       }
+      if (maxTokens > (reasoningBudgetFloor.get(budgetKey) ?? 0)) reasoningBudgetFloor.set(budgetKey, maxTokens);
       return { text, inputTokens: totalInput, outputTokens: totalOutput };
     }
 
@@ -463,6 +471,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
       if (reasoningExhausted) throw reasoningError();
       throw new LLMError(`${providerLabel} returned an empty stream.`, { code: 'provider_error', retryable: true });
     }
+    if (maxTokens > (reasoningBudgetFloor.get(budgetKey) ?? 0)) reasoningBudgetFloor.set(budgetKey, maxTokens);
     return {
       text: full,
       inputTokens: totalInput,
