@@ -1,4 +1,11 @@
-import type { ChapterContext, ContinuityIssue, ModelConfig, Project } from '@/lib/types';
+import type {
+  BlueprintPayload,
+  ChapterBeatSheet,
+  ChapterContext,
+  ContinuityIssue,
+  ModelConfig,
+  Project,
+} from '@/lib/types';
 import { outputBudget } from '@/lib/llm/limits';
 
 // The four pipeline system prompts follow the product specification. Placeholders are
@@ -112,6 +119,9 @@ WRITING RULES:
 3. Advance both the plot and the characters' internal emotional arcs.
 4. Never summarize scenes—dramatize them in real time. Avoid repetitive AI clichés and melodrama.
 5. Hit the target word count (${project.wordsPerChapter} words; acceptable range ${min}–${max}) and end on the planned hook/transition.
+6. Stage the cast: the listed characters must interact with each other in every scene, shaped by the relationships given. Let alliances, debts, and secrets color what they say - and what they leave unsaid.
+7. Mine the lore, then twist it: dramatize at least one incident seeded from the lore, but subvert it - the obvious outcome fails, the cost is hidden, or the truth is the opposite of what everyone believes.
+8. Plan forward: plant at least one concrete setup (object, promise, suspicion, wound, or lie) that the next chapter's beat sheet pays off. Do not resolve it in this chapter.
 Output ONLY the chapter prose.`;
 }
 
@@ -211,6 +221,37 @@ function renderLore(context: ChapterContext): string {
     .join('\n');
 }
 
+function renderInteractions(context: ChapterContext): string {
+  const list = context.interactions || [];
+  if (!list.length) return '(No pairwise relationships recorded among the active cast.)';
+  return list.map((i) => `- ${i.characters[0]} ↔ ${i.characters[1]}: ${i.relationship}`).join('\n');
+}
+
+function renderIncidentSeeds(context: ChapterContext): string {
+  const seeds = context.incidentSeeds || [];
+  if (!seeds.length) return '(No lore incident seeds are available yet.)';
+  return seeds
+    .map(
+      (s) =>
+        `- [${s.category}] ${s.title}${s.relatedCharacters.length ? ` (linked to ${s.relatedCharacters.join(', ')})` : ''}: ${s.details}`,
+    )
+    .join('\n');
+}
+
+function renderNextChapter(context: ChapterContext): string {
+  const next = context.nextChapter;
+  if (!next) return '(This is the final chapter. Resolve the book instead of setting up more.)';
+  return [
+    `Chapter ${next.number} — ${next.title} (POV: ${next.povCharacter}; timeline: ${next.timelineMarker || 'unspecified'})`,
+    ...next.beats.map((b, i) => `Scene ${i + 1}: Goal: ${b.goal} | Conflict: ${b.conflict} | Outcome: ${b.outcome}`),
+    next.threadsAdvanced.length ? `Threads it advances: ${next.threadsAdvanced.join('; ')}` : '',
+    next.threadsResolved.length ? `Threads it resolves: ${next.threadsResolved.join('; ')}` : '',
+    `Its planned ending hook: ${next.endingHook}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 function writingContextParts(context: ChapterContext): string[] {
   const { project, chapter } = context;
   const parts: string[] = [];
@@ -220,6 +261,9 @@ function writingContextParts(context: ChapterContext): string[] {
   parts.push(`=== BOOK GUIDE (WHOLE-BOOK CHART) ===\n${renderBookGuide(context)}`);
   parts.push(`=== OPEN PLOT THREADS ===\n${renderThreads(context)}`);
   parts.push(`=== RELEVANT LORE ENTRIES ===\n${renderLore(context)}`);
+  parts.push(`=== HOW THE ACTIVE CAST RELATES (stage these interactions) ===\n${renderInteractions(context)}`);
+  parts.push(`=== INCIDENT SEEDS FROM LORE (dramatize at least one, but twist it) ===\n${renderIncidentSeeds(context)}`);
+  parts.push(`=== NEXT CHAPTER ALREADY PLANNED (plant setups for it; do not resolve them) ===\n${renderNextChapter(context)}`);
   if (context.project.notes?.trim()) {
     parts.push(`=== AUTHOR NOTES (always follow these while writing) ===\n${context.project.notes.trim()}`);
   }
@@ -553,4 +597,178 @@ export function maxTokensForBlueprint(project: Project): number {
 
 export function maxTokensForChapter(project: Project): number {
   return Math.min(outputBudget(project.modelConfig), Math.max(3000, Math.ceil(project.wordsPerChapter * 1.8) + 600));
+}
+
+// ---------------------------------------------------------------------------
+// Chunked blueprint generation (large books)
+// ---------------------------------------------------------------------------
+
+/** The non-chapter parts of a blueprint, shared by the core call and beat batches. */
+export type BlueprintCoreParts = Pick<
+  BlueprintPayload,
+  'story_bible' | 'characters' | 'plot_outline' | 'plot_threads'
+>;
+
+export function blueprintCoreSystemPrompt(): string {
+  return `You are a bestselling novelist and master story architect. You are building the core of a Novel Blueprint in strict JSON format:
+1. \`story_bible\`: World rules, setting, constraints, and style rules that must never be violated.
+2. \`characters\`: Full cast with distinct voices, desires, flaws, secrets, relationships, and complete 4-stage character arcs (Beginning, Turning Point, Climax, Resolution).
+3. \`plot_outline\`: Full story structure (Setup, Inciting Incident, Rising Action, Midpoint Twist, Dark Night of the Soul, Climax, Resolution) plus major subplots and Chekhov's guns.
+4. \`plot_threads\`: Every major open thread with title, description, introduced_in_chapter, and target_resolution_chapter.
+
+The chapter beat sheets are written in a later step, so do NOT include \`chapter_beats\` here.
+Output ONLY a single valid JSON object. No markdown fences, no commentary, and no text before or after the JSON.`;
+}
+
+export function blueprintCoreUserPrompt(project: Project): string {
+  return `Create the core of the Novel Blueprint for this project.
+
+PROJECT
+Title: ${project.title}
+Genre: ${project.genre}${project.subGenre ? ` / ${project.subGenre}` : ''}
+Tone: ${project.tone || 'Atmospheric'}
+Point of view: ${project.pov}
+Tense: ${project.tense}
+Target chapters: ${project.targetChapters}
+Target words per chapter: ${project.wordsPerChapter}
+Premise: ${project.premise}${project.notes?.trim() ? `
+Author notes (follow these): ${project.notes.trim()}` : ''}
+
+REQUIRED JSON SHAPE
+{
+  "story_bible": {
+    "world_rules": "string",
+    "magic_or_tech_system": "string",
+    "geography_and_locations": "string (name each key location; separate with newlines)",
+    "factions_and_culture": "string",
+    "core_themes": "string",
+    "style_guidelines": "string"
+  },
+  "characters": [
+    {
+      "name": "full name",
+      "role": "protagonist | antagonist | supporting",
+      "personality": "string",
+      "core_desire": "string",
+      "fatal_flaw": "string",
+      "secret": "string",
+      "voice_and_speech_pattern": "string",
+      "arc_beginning": "string",
+      "arc_turning_point": "string",
+      "arc_climax": "string",
+      "arc_resolution": "string",
+      "relationships": [{ "name": "exact name of another cast member", "relationship": "string" }]
+    }
+  ],
+  "plot_outline": {
+    "setup": "string",
+    "inciting_incident": "string",
+    "rising_action": "string",
+    "midpoint_twist": "string",
+    "dark_night_of_the_soul": "string",
+    "climax": "string",
+    "resolution": "string",
+    "subplots": [{ "title": "string", "description": "string" }],
+    "chekhovs_guns": [{ "item": "string", "setup": "string", "payoff": "string" }]
+  },
+  "plot_threads": [
+    { "title": "string", "description": "string", "introduced_in_chapter": 1, "target_resolution_chapter": ${project.targetChapters} }
+  ]
+}
+
+HARD REQUIREMENTS
+- Use 3 to 8 distinct, non-interchangeable characters with different voices on the page.
+- Plan the whole arc: setup, inciting incident, rising action, a midpoint reversal that changes the meaning of earlier clues, a dark night of the soul, a climax, and a resolution. Space the major turns across ${project.targetChapters} chapters.
+- Every plot thread needs introduced_in_chapter <= target_resolution_chapter <= ${project.targetChapters}. At least one thread must remain open until the final chapter.
+- Chekhov's guns must be planted early and pay off in the climax or resolution.
+- Return only JSON.`;
+}
+
+export function chapterBeatsBatchSystemPrompt(from: number, to: number, totalChapters: number): string {
+  return `You are a bestselling novelist and master story architect continuing a Novel Blueprint whose Story Bible, cast, plot outline, and plot threads are already fixed.
+Write the chapter beat sheets for Chapters ${from} through ${to} of ${totalChapters} in strict JSON format.
+For EVERY chapter in that range define: chapter_number, title, pov_character, timeline_marker, 3-5 granular scene beats (Goal, Conflict, Outcome), character arc progression, plot threads advanced/resolved, and an ending hook.
+
+Output ONLY a single valid JSON object of the shape {"chapter_beats":[...]}. No markdown fences, no commentary, and no text before or after the JSON.`;
+}
+
+export function chapterBeatsBatchUserPrompt(args: {
+  project: Project;
+  core: BlueprintCoreParts;
+  previousBeats: ChapterBeatSheet[];
+  from: number;
+  to: number;
+}): string {
+  const { project, core, previousBeats, from, to } = args;
+  const bible = core.story_bible;
+  const threads = core.plot_threads
+    .map((t) => `- "${t.title}" (opened Ch ${t.introduced_in_chapter}, resolves by Ch ${t.target_resolution_chapter}): ${t.description}`)
+    .join('\n');
+  const cast = core.characters
+    .map((c) => `- ${c.name} (${c.role}): voice="${c.voice_and_speech_pattern}"; desire="${c.core_desire}"`)
+    .join('\n');
+  const prior = previousBeats.length
+    ? previousBeats
+        .map(
+          (b) =>
+            `Chapter ${b.chapter_number} "${b.title}" (POV ${b.pov_character}, ${b.timeline_marker}) ended: ${b.ending_hook}`,
+        )
+        .join('\n')
+    : '(This is the first batch.)';
+
+  return `Write the chapter beat sheets for Chapters ${from}-${to} of ${project.targetChapters} in "${project.title}" (${project.genre}).
+
+STORY BIBLE
+World rules: ${bible.world_rules}
+Magic / tech: ${bible.magic_or_tech_system}
+Geography: ${bible.geography_and_locations}
+Factions & culture: ${bible.factions_and_culture}
+Themes: ${bible.core_themes}
+Style: ${bible.style_guidelines}
+
+PLOT OUTLINE
+Setup: ${core.plot_outline.setup}
+Inciting incident: ${core.plot_outline.inciting_incident}
+Rising action: ${core.plot_outline.rising_action}
+Midpoint twist: ${core.plot_outline.midpoint_twist}
+Dark night of the soul: ${core.plot_outline.dark_night_of_the_soul}
+Climax: ${core.plot_outline.climax}
+Resolution: ${core.plot_outline.resolution}
+
+CAST
+${cast}
+
+PLOT THREADS (refer to them by their exact titles)
+${threads}
+
+PREVIOUSLY WRITTEN CHAPTERS
+${prior}
+
+REQUIRED JSON SHAPE
+{
+  "chapter_beats": [
+    {
+      "chapter_number": ${from},
+      "title": "string",
+      "pov_character": "exact name of a character in the cast",
+      "timeline_marker": "string (in-story day/time, e.g. 'Day 1 — Dusk')",
+      "beats": [
+        { "goal": "string", "conflict": "string", "outcome": "string" },
+        { "goal": "string", "conflict": "string", "outcome": "string" },
+        { "goal": "string", "conflict": "string", "outcome": "string" }
+      ],
+      "character_arc_progression": "string",
+      "plot_threads_advanced": ["exact title of a thread"],
+      "plot_threads_resolved": ["exact title of a thread, only if resolved in this chapter"],
+      "ending_hook": "string"
+    }
+  ]
+}
+
+HARD REQUIREMENTS
+- Exactly ${to - from + 1} entries, numbered ${from} through ${to} in order.
+- Every chapter has 3 to 5 scene beats with a concrete Goal, Conflict, and Outcome.
+- pov_character and plot thread titles must match the cast and PLOT THREADS exactly.
+- Continue the timeline and the arc from the previously written chapters; do not repeat their events.
+- Return only JSON.`;
 }

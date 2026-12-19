@@ -69,7 +69,7 @@ const customConfig = {
   maxOutputTokens: 64000,
 };
 
-async function createProject(title, config = demoConfig) {
+async function createProject(title, config = demoConfig, targetChapters = 2) {
   const res = await api('POST', '/api/projects', {
     title,
     genre: 'Fantasy',
@@ -78,7 +78,7 @@ async function createProject(title, config = demoConfig) {
     pov: '3rd limited',
     tense: 'past',
     premise: 'A lamplighter discovers the harbor lantern stores the memories of the town.',
-    targetChapters: 2,
+    targetChapters,
     wordsPerChapter: 300,
     modelConfig: config,
   });
@@ -195,11 +195,16 @@ const blueprintPayload = {
       target_resolution_chapter: 2,
     },
   ],
-  chapter_beats: [1, 2].map((n) => ({
+  chapter_beats: [1, 2].map((n) => beatFor(n)),
+};
+const prose300 = Array.from({ length: 300 }, (_, i) => `lantern${i + 1}`).join(' ');
+
+function beatFor(n) {
+  return {
     chapter_number: n,
-    title: n === 1 ? 'The Lantern' : 'The Vault',
+    title: `Chapter ${n}`,
     pov_character: 'Aria Vale',
-    timeline_marker: n === 1 ? 'Day 1 - Dusk' : 'Day 2 - Midnight',
+    timeline_marker: `Day ${n} - Dusk`,
     beats: [1, 2, 3].map((b) => ({
       goal: `Aria pursues goal ${b} in chapter ${n}.`,
       conflict: `Bram blocks her attempt ${b} in chapter ${n}.`,
@@ -208,12 +213,27 @@ const blueprintPayload = {
     character_arc_progression: 'Aria moves from obedience toward defiance.',
     plot_threads_advanced: ['The Missing Key'],
     plot_threads_resolved: n === 2 ? ['The Missing Key'] : [],
-    ending_hook: n === 1 ? 'A key turns in the locked draw.' : 'The vault door finally opens.',
-  })),
-};
-const prose300 = Array.from({ length: 300 }, (_, i) => `lantern${i + 1}`).join(' ');
+    ending_hook: `Chapter ${n} ends on a new discovery.`,
+  };
+}
 
 function mockReply(system) {
+  const batch = system.match(/Write the chapter beat sheets for Chapters (\d+) through (\d+)/);
+  if (batch) {
+    const from = Number(batch[1]);
+    const to = Number(batch[2]);
+    return JSON.stringify({
+      chapter_beats: Array.from({ length: to - from + 1 }, (_, index) => beatFor(from + index)),
+    });
+  }
+  if (system.includes('building the core of a Novel Blueprint')) {
+    return JSON.stringify({
+      story_bible: blueprintPayload.story_bible,
+      characters: blueprintPayload.characters,
+      plot_outline: blueprintPayload.plot_outline,
+      plot_threads: blueprintPayload.plot_threads,
+    });
+  }
   if (system.includes('master story architect')) return JSON.stringify(blueprintPayload);
   if (system.includes('master fiction author writing')) return prose300;
   if (system.includes('ruthless continuity editor')) return JSON.stringify({ passed: true, issues: [] });
@@ -478,6 +498,39 @@ try {
     'restarted book has both chapters completed',
     t4Chapters.length === 2 && t4Chapters.every((c) => c.status === 'completed'),
     JSON.stringify(t4Chapters),
+  );
+
+  // ---- Test 5: large books generate the blueprint in parts ----
+  const t5 = await createProject('Verify Chunked Blueprint', customConfig, 10);
+  const start5 = await api('POST', `/api/projects/${t5}/auto-write`, {});
+  check('10-chapter auto-write starts', start5.status === 202);
+  const job5 = await waitJob(t5, { timeoutMs: 90000 });
+  check(
+    '10-chapter auto-write completes',
+    job5.status === 'completed' && job5.progress === 100,
+    `status=${job5.status} error=${job5.error}`,
+  );
+  const t5Chapters = chapterRows(t5);
+  check(
+    'all 10 chapters are created and completed',
+    t5Chapters.length === 10 && t5Chapters.every((c) => c.status === 'completed'),
+    `count=${t5Chapters.length}`,
+  );
+  const t5BlueprintCalls = db
+    .prepare("SELECT COUNT(*) AS count FROM usage_events WHERE job_id = ? AND stage = 'blueprint'")
+    .get(job5.id);
+  check(
+    'blueprint is generated in parts (core + beat batches)',
+    Number(t5BlueprintCalls?.count || 0) === 3,
+    `calls=${t5BlueprintCalls?.count}`,
+  );
+  const t5BatchEvents = db
+    .prepare("SELECT message FROM job_events WHERE job_id = ? AND type = 'blueprint' AND message LIKE 'Chapter beats%' ORDER BY rowid")
+    .all(job5.id);
+  check(
+    'each beat batch is reported in the task log',
+    t5BatchEvents.length === 2 && /1-5/.test(t5BatchEvents[0].message) && /6-10/.test(t5BatchEvents[1].message),
+    t5BatchEvents.map((e) => e.message).join(' | '),
   );
 } catch (error) {
   failures.push(`Unhandled test error: ${error.message}`);

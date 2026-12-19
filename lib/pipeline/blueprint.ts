@@ -6,11 +6,25 @@ import {
   insertChapter,
   listChapters,
 } from '@/lib/db/chapters';
-import { recordUsage } from '@/lib/db/jobs';
+import { appendJobEvent, recordUsage } from '@/lib/db/jobs';
 import { callJSON, type LLMUsage } from '@/lib/llm';
-import { buildBlueprintSchema, type BlueprintParsed } from '@/lib/llm/schemas';
+import {
+  blueprintCoreSchema,
+  buildBlueprintSchema,
+  buildChapterBeatsBatchSchema,
+  type BlueprintParsed,
+} from '@/lib/llm/schemas';
 import { demoBlueprint } from '@/lib/llm/demo';
-import { blueprintSystemPrompt, blueprintUserPrompt, maxTokensForBlueprint, modelForStage } from './prompts';
+import {
+  blueprintCoreSystemPrompt,
+  blueprintCoreUserPrompt,
+  blueprintSystemPrompt,
+  blueprintUserPrompt,
+  chapterBeatsBatchSystemPrompt,
+  chapterBeatsBatchUserPrompt,
+  maxTokensForBlueprint,
+  modelForStage,
+} from './prompts';
 import type { BlueprintPayload, ChapterBeatSheet, Project, ProjectOverview } from '@/lib/types';
 import { getProjectOverview } from '@/lib/db/overview';
 
@@ -92,6 +106,11 @@ function normalizeBlueprint(parsed: BlueprintParsed, project: Project): Blueprin
   };
 }
 
+/** Books at or below this size keep the original single-call blueprint. */
+const BLUEPRINT_SINGLE_CALL_LIMIT = 8;
+/** Chapters per partial blueprint call for larger books. */
+const BEAT_BATCH_SIZE = 5;
+
 /** Call Stage 1 and persist the complete blueprint, replacing any earlier planned chapters. */
 export async function generateBlueprint(
   projectId: string,
@@ -119,21 +138,77 @@ export async function generateBlueprint(
     });
   };
 
-  const result = await callJSON({
-    config: project.modelConfig,
-    model,
-    system: blueprintSystemPrompt(project.targetChapters),
-    user: blueprintUserPrompt(project),
-    schema: buildBlueprintSchema(project.targetChapters),
-    temperature: 0.3,
-    maxTokens: maxTokensForBlueprint(project),
-    stage: 'blueprint',
-    signal: options.signal,
-    onUsage,
-    demo: () => demoBlueprint(project),
-  });
+  // Large blueprints are generated in parts: one call for the story core and
+  // short batches of chapter beats. Reasoning models otherwise spend the whole
+  // output budget thinking about the entire document and never emit it.
+  const chunked = project.modelConfig.provider !== 'demo' && project.targetChapters > BLUEPRINT_SINGLE_CALL_LIMIT;
+  let parsed: BlueprintParsed;
 
-  const blueprint = normalizeBlueprint(result.data, project);
+  if (!chunked) {
+    const result = await callJSON({
+      config: project.modelConfig,
+      model,
+      system: blueprintSystemPrompt(project.targetChapters),
+      user: blueprintUserPrompt(project),
+      schema: buildBlueprintSchema(project.targetChapters),
+      temperature: 0.3,
+      maxTokens: maxTokensForBlueprint(project),
+      stage: 'blueprint',
+      signal: options.signal,
+      onUsage,
+      demo: () => demoBlueprint(project),
+    });
+    parsed = result.data;
+  } else {
+    const core = await callJSON({
+      config: project.modelConfig,
+      model,
+      system: blueprintCoreSystemPrompt(),
+      user: blueprintCoreUserPrompt(project),
+      schema: blueprintCoreSchema,
+      temperature: 0.3,
+      maxTokens: maxTokensForBlueprint(project),
+      stage: 'blueprint',
+      signal: options.signal,
+      onUsage,
+      demo: () => demoBlueprint(project),
+    });
+    if (options.jobId) {
+      appendJobEvent(options.jobId, projectId, 'blueprint', 'Story Bible, cast, plot outline, and plot threads ready.');
+    }
+
+    const beats: BlueprintParsed['chapter_beats'] = [];
+    const batchCount = Math.ceil(project.targetChapters / BEAT_BATCH_SIZE);
+    for (let batch = 0; batch < batchCount; batch++) {
+      const from = batch * BEAT_BATCH_SIZE + 1;
+      const to = Math.min(project.targetChapters, from + BEAT_BATCH_SIZE - 1);
+      const result = await callJSON({
+        config: project.modelConfig,
+        model,
+        system: chapterBeatsBatchSystemPrompt(from, to, project.targetChapters),
+        user: chapterBeatsBatchUserPrompt({ project, core: core.data, previousBeats: beats.slice(-2), from, to }),
+        schema: buildChapterBeatsBatchSchema(from, to),
+        temperature: 0.3,
+        maxTokens: maxTokensForBlueprint(project),
+        stage: 'blueprint',
+        signal: options.signal,
+        onUsage,
+        demo: () => ({ chapter_beats: demoBlueprint(project).chapter_beats.slice(from - 1, to) }),
+      });
+      beats.push(...result.data.chapter_beats);
+      if (options.jobId) {
+        appendJobEvent(
+          options.jobId,
+          projectId,
+          'blueprint',
+          `Chapter beats ${from}-${to} of ${project.targetChapters} ready (${batch + 1}/${batchCount}).`,
+        );
+      }
+    }
+    parsed = { ...core.data, chapter_beats: beats };
+  }
+
+  const blueprint = normalizeBlueprint(parsed, project);
   saveBlueprint(projectId, blueprint);
   return getProjectOverview(projectId)!;
 }

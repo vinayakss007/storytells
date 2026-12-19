@@ -200,6 +200,69 @@ export function buildBlueprintSchema(totalChapters: number) {
 }
 
 // ---------------------------------------------------------------------------
+// Stage 1 (chunked) — Blueprint core and chapter-beat batches
+// ---------------------------------------------------------------------------
+
+/**
+ * The non-chapter parts of the blueprint. Used when a large book's blueprint is
+ * generated in several smaller calls so one request never has to produce the
+ * whole document.
+ */
+export const blueprintCoreSchema = blueprintBaseSchema.omit({ chapter_beats: true }).superRefine((value, ctx) => {
+  const names = new Set(value.characters.map((c) => c.name.trim().toLowerCase()));
+  if (names.size !== value.characters.length) {
+    ctx.addIssue({ code: 'custom', path: ['characters'], message: 'Character names must be unique' });
+  }
+  if (!value.characters.some((c) => c.role === 'protagonist')) {
+    ctx.addIssue({ code: 'custom', path: ['characters'], message: 'At least one character must have role "protagonist"' });
+  }
+  const threadTitles = new Set(value.plot_threads.map((t) => t.title.trim().toLowerCase()));
+  if (threadTitles.size !== value.plot_threads.length) {
+    ctx.addIssue({ code: 'custom', path: ['plot_threads'], message: 'Plot thread titles must be unique' });
+  }
+  value.characters.forEach((character, index) => {
+    (character.relationships || []).forEach((rel, relIndex) => {
+      if (rel.name.trim().toLowerCase() === character.name.trim().toLowerCase()) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['characters', index, 'relationships', relIndex, 'name'],
+          message: 'A character cannot have a relationship with themselves',
+        });
+      } else if (!names.has(rel.name.trim().toLowerCase())) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['characters', index, 'relationships', relIndex, 'name'],
+          message: `Relationship target "${rel.name}" must be a character in the cast`,
+        });
+      }
+    });
+  });
+});
+
+/** One batch of chapter beats; chapter numbers must match the requested range. */
+export function buildChapterBeatsBatchSchema(from: number, to: number) {
+  const expected = to - from + 1;
+  return z.object({ chapter_beats: z.array(chapterBeatSchema) }).superRefine((value, ctx) => {
+    if (value.chapter_beats.length !== expected) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['chapter_beats'],
+        message: `chapter_beats must contain exactly ${expected} entries for Chapters ${from}-${to} (got ${value.chapter_beats.length})`,
+      });
+    }
+    value.chapter_beats.forEach((beat, index) => {
+      if (beat.chapter_number !== from + index) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['chapter_beats', index, 'chapter_number'],
+          message: `chapter_beats[${index}].chapter_number must be ${from + index}`,
+        });
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Stage 3 — Continuity Auditor
 // ---------------------------------------------------------------------------
 
