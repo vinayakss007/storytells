@@ -18,6 +18,7 @@ import {
   RotateCcw,
   Sparkles,
   Square,
+  StickyNote,
   Trash2,
   X,
 } from 'lucide-react';
@@ -98,6 +99,8 @@ export default function WorkspacePage() {
   const [chapterError, setChapterError] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [draftContent, setDraftContent] = useState('');
+  const [jumpRequest, setJumpRequest] = useState<{ from: number; to: number; nonce: number } | null>(null);
+  const jumpNonceRef = useRef(0);
 
   const [saving, setSaving] = useState(false);
   const [streaming, setStreaming] = useState<StreamState | null>(null);
@@ -116,6 +119,9 @@ export default function WorkspacePage() {
   const [stopConfirmOpen, setStopConfirmOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ kind: 'thread' | 'lore'; id: string; title: string } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [notesDraft, setNotesDraft] = useState('');
+  const [notesSaving, setNotesSaving] = useState(false);
 
   const [entityBusy, setEntityBusy] = useState(false);
   const [characterModal, setCharacterModal] = useState<{ open: boolean; character: Character | null }>({
@@ -164,6 +170,7 @@ export default function WorkspacePage() {
     setDraftTitle(chapter.title);
     setDraftContent(chapter.content);
     setChapterError(null);
+    setJumpRequest(null);
   }, []);
 
   const fetchChapterFor = useCallback(
@@ -218,8 +225,12 @@ export default function WorkspacePage() {
     try {
       const data = await apiFetch<ProjectOverview>(`/api/projects/${projectId}`);
       setOverview(data);
-      if (data.project.status === 'draft' || data.project.status === 'planned') {
+      if ((data.project.status === 'draft' || data.project.status === 'planned') && !data.activeJob) {
         router.replace(`/projects/${projectId}/blueprint`);
+        return;
+      }
+      if (data.chapters.length === 0) {
+        // Background planning is still running; keep polling until chapters appear.
         return;
       }
       const next = data.chapters.find((chapter) => chapter.status !== 'completed') ?? data.chapters[0];
@@ -270,7 +281,12 @@ export default function WorkspacePage() {
               'success',
             );
           } else if (finished.status === 'failed') {
-            pushToast(finished.error ? `Background job failed: ${finished.error}` : 'The background job failed.', 'error');
+            pushToast(
+              finished.error
+                ? `Background job failed: ${finished.error}${finished.autoResume ? ' Retrying automatically.' : ''}`
+                : 'The background job failed.',
+              'error',
+            );
           } else if (finished.type === 'resync' && finished.status === 'stopped') {
             pushToast('Memory re-sync stopped.', 'info');
           }
@@ -285,7 +301,10 @@ export default function WorkspacePage() {
     }
   }, [projectId, refreshOverview, fetchChapterFor, pushToast]);
 
-  const hasActiveWork = Boolean(overview?.activeJob) || Boolean(jobInfo?.runnerActive);
+  const latestJob: Job | null = jobInfo?.job ?? overview?.latestJob ?? null;
+  // Keep polling while a failed autopilot job waits for its automatic retry.
+  const willAutoRetry = Boolean(latestJob && latestJob.status === 'failed' && latestJob.autoResume);
+  const hasActiveWork = Boolean(overview?.activeJob) || Boolean(jobInfo?.runnerActive) || willAutoRetry;
   useEffect(() => {
     if (!hasActiveWork) return;
     const interval = window.setInterval(() => {
@@ -345,6 +364,7 @@ export default function WorkspacePage() {
     setDraftContent('');
     setChapterError(null);
     setStreamError(null);
+    setJumpRequest(null);
     await fetchChapterFor(n, { force: true });
     setChapterLoading(false);
   };
@@ -594,14 +614,17 @@ export default function WorkspacePage() {
 
   const startAutoWrite = async () => {
     if (!overview || !project || !projectId || jobActive || streaming || jobControlBusy) return;
-    if (['draft', 'planned'].includes(project.status)) {
-      pushToast('Approve the blueprint before starting auto-write.', 'warn');
-      return;
-    }
-    if (!nextChapter) return;
-    if (editorDirty) {
-      pushToast('Save or discard your edits before starting auto-write.', 'warn');
-      return;
+    const hasBlueprint = Boolean(overview.storyBible) && overview.chapters.length === project.targetChapters;
+    if (hasBlueprint) {
+      if (['draft', 'planned'].includes(project.status)) {
+        pushToast('Approve the blueprint before starting auto-write.', 'warn');
+        return;
+      }
+      if (!nextChapter) return;
+      if (editorDirty) {
+        pushToast('Save or discard your edits before starting auto-write.', 'warn');
+        return;
+      }
     }
     setJobControlBusy('start');
     try {
@@ -617,9 +640,13 @@ export default function WorkspacePage() {
         usage: prev?.usage ?? data.overview.usage,
         runnerActive: true,
       }));
-      pushToast(`Auto-write started at Chapter ${data.job.currentChapter ?? nextChapter.chapterNumber}.`, 'success');
-      const target = data.job.currentChapter ?? nextChapter.chapterNumber;
-      await openChapter(target);
+      if (hasBlueprint) {
+        const target = data.job.currentChapter ?? nextChapter?.chapterNumber ?? 1;
+        pushToast(`Auto-write started at Chapter ${target}.`, 'success');
+        await openChapter(target);
+      } else {
+        pushToast('Background planning and writing started. You can close this tab.', 'success');
+      }
     } catch (error) {
       pushToast(errorMessage(error), 'error');
       try {
@@ -649,7 +676,7 @@ export default function WorkspacePage() {
           'info',
         );
       } else if (action === 'pause') {
-        pushToast('Pause requested. The chapter in progress will finish first.', 'info');
+        pushToast('Pause requested. The current step will finish first.', 'info');
       } else {
         pushToast(data.job.type === 'auto_write' ? 'Auto-write resumed.' : 'Memory re-sync resumed.', 'success');
       }
@@ -885,6 +912,34 @@ export default function WorkspacePage() {
   };
 
   // -------------------------------------------------------------------------
+  // Author notes
+  // -------------------------------------------------------------------------
+
+  const openNotes = () => {
+    if (!project) return;
+    setNotesDraft(project.notes || '');
+    setNotesOpen(true);
+  };
+
+  const saveNotes = async () => {
+    if (!projectId || notesSaving) return;
+    setNotesSaving(true);
+    try {
+      const fresh = await apiFetch<ProjectOverview>(`/api/projects/${projectId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ notes: notesDraft }),
+      });
+      setOverview(fresh);
+      setNotesOpen(false);
+      pushToast('Author notes saved. Every new chapter will follow them.', 'success');
+    } catch (error) {
+      pushToast(errorMessage(error), 'error');
+    } finally {
+      setNotesSaving(false);
+    }
+  };
+
+  // -------------------------------------------------------------------------
   // Gates
   // -------------------------------------------------------------------------
 
@@ -924,6 +979,98 @@ export default function WorkspacePage() {
     );
   }
 
+  // Background planning runs before any chapters exist. Show it as a live background task.
+  if (chapters.length === 0) {
+    const planningJob = activeJob;
+    const lastJob = overview.latestJob;
+    return (
+      <div className="workspace-gate">
+        <div className="gate-card">
+          <div className="eyebrow">Background task · Stage 1</div>
+          <h1 className="serif">Planning “{project.title}”.</h1>
+          <p className="muted">
+            The background worker is building the Story Bible, cast, plot threads, and {project.targetChapters} chapter
+            beats. When planning ends, auto-write starts on its own. This runs on the server, so you can close this tab.
+          </p>
+          {planningJob ? (
+            <>
+              <div className="alert" role="status">
+                {planningJob.status === 'paused' ? <Pause size={16} aria-hidden /> : <Spinner size={16} />}
+                <span>
+                  {planningJob.status === 'paused'
+                    ? 'Planning is paused. Resume to continue.'
+                    : 'Planning is running in the background. Chapters appear here as soon as the plan is ready.'}
+                </span>
+              </div>
+              <div className="review-error-actions">
+                {planningJob.status === 'paused' ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void controlActiveJob('resume')}
+                    disabled={jobControlBusy !== null}
+                  >
+                    {jobControlBusy === 'resume' ? <Spinner size={14} /> : <Play size={14} aria-hidden />} Resume planning
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => void controlActiveJob('pause')}
+                    disabled={jobControlBusy !== null}
+                  >
+                    {jobControlBusy === 'pause' ? <Spinner size={14} /> : <Pause size={14} aria-hidden />} Pause
+                  </button>
+                )}
+                <Link href="/" className="btn btn-ghost">
+                  <ArrowLeft size={15} aria-hidden /> Back to library
+                </Link>
+              </div>
+            </>
+          ) : lastJob?.status === 'failed' ? (
+            <>
+              <div className="alert alert-error" role="alert">
+                <span>
+                  {lastJob.error || 'Planning failed.'}
+                  {lastJob.autoResume
+                    ? ' The background worker will retry automatically in about 30 seconds.'
+                    : ' Automatic retries are finished. Start planning again to continue.'}
+                </span>
+              </div>
+              <div className="review-error-actions">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void startAutoWrite()}
+                  disabled={jobControlBusy === 'start'}
+                >
+                  {jobControlBusy === 'start' ? <Spinner size={14} /> : <Sparkles size={14} aria-hidden />} Start planning again
+                </button>
+                <Link href="/" className="btn btn-secondary">
+                  <ArrowLeft size={15} aria-hidden /> Back to library
+                </Link>
+              </div>
+            </>
+          ) : (
+            <div className="review-error-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void startAutoWrite()}
+                disabled={jobControlBusy === 'start'}
+              >
+                {jobControlBusy === 'start' ? <Spinner size={14} /> : <Sparkles size={14} aria-hidden />} Start planning and writing
+              </button>
+              <Link href="/" className="btn btn-secondary">
+                <ArrowLeft size={15} aria-hidden /> Back to library
+              </Link>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
   const progressPct = activeJob ? Math.min(100, Math.max(0, Math.round(activeJob.progress))) : 0;
   const autoWriteLabel = project.status === 'paused' && completedChapters > 0 ? 'Continue Auto-Write' : 'Auto-Write Entire Novel';
 
@@ -944,6 +1091,7 @@ export default function WorkspacePage() {
               {project.genre}
               {project.subGenre ? ` · ${project.subGenre}` : ''}
               {project.tone ? ` · ${project.tone}` : ''}
+              {` · Owner: ${project.ownerName || 'Guest'}`}
             </span>
           </div>
           <StatusBadge status={project.status} pulse={project.status === 'writing'} className="ws-project-status" />
@@ -960,6 +1108,14 @@ export default function WorkspacePage() {
         </div>
 
         <div className="ws-top-actions">
+          <button
+            type="button"
+            className="btn btn-outline-light btn-sm ws-top-link"
+            onClick={openNotes}
+            title="Author notes for future chapters"
+          >
+            <StickyNote size={15} aria-hidden /> <span className="ws-hide-sm">Notes{project.notes?.trim() ? ' ·' : ''}</span>
+          </button>
           <Link href={`/projects/${project.id}/blueprint`} className="btn btn-outline-light btn-sm ws-top-link" title="Review the blueprint">
             <BookOpen size={15} aria-hidden /> <span className="ws-hide-sm">Blueprint</span>
           </Link>
@@ -1039,12 +1195,13 @@ export default function WorkspacePage() {
               <div className="job-bar-title-row">
                 <strong>{activeJob.type === 'auto_write' ? 'Auto-Write Entire Novel' : 'Re-syncing story memory'}</strong>
                 <StatusBadge status={activeJob.status} pulse={activeJob.status === 'running'} />
+                <span className="job-bar-owner">Requested by {activeJob.requestedByName || 'Guest'}</span>
               </div>
               <span className="job-bar-sub">
                 {activeJob.type === 'auto_write'
                   ? activeJob.status === 'paused'
-                    ? 'Paused. The chapter in progress finishes first; Resume continues from the next chapter.'
-                    : `Chapter ${activeJob.currentChapter ?? '—'}${activeJob.totalChapters ? ` of ${activeJob.totalChapters}` : ''} · Stage 2 → 3 → 4`
+                    ? 'Paused. The current step finishes first; Resume continues from the next step.'
+                    : `Chapter ${activeJob.currentChapter ?? '—'}${activeJob.totalChapters ? ` of ${activeJob.totalChapters}` : ''} · Stage 2 → 3 → 4 · runs in the background`
                   : activeJob.status === 'paused'
                     ? `Paused at Chapter ${activeJob.currentChapter ?? '—'}. Resume to keep re-extracting memory.`
                     : `At Chapter ${activeJob.currentChapter ?? '—'} · re-extracting summaries, character states, lore, and threads`}
@@ -1169,6 +1326,7 @@ export default function WorkspacePage() {
             onWriteNext={handleWriteNext}
             nextChapterNumber={nextChapterNumber}
             activeJob={activeJob}
+            jumpRequest={jumpRequest}
             pushToast={pushToast}
           />
         </main>
@@ -1187,6 +1345,12 @@ export default function WorkspacePage() {
             overview={overview}
             jobActive={jobActive}
             streaming={streaming}
+            draftContent={draftContent}
+            onShowInEditor={(range) => {
+              jumpNonceRef.current += 1;
+              setJumpRequest({ ...range, nonce: jumpNonceRef.current });
+              setRightOpen(false);
+            }}
             onRestoreVersion={restoreVersion}
             restoreBusy={restoreBusy}
           />
@@ -1332,6 +1496,52 @@ export default function WorkspacePage() {
             ? 'This removes the thread from the tracker and from the open-threads context sent to future chapters. Existing prose and chapter beats are unchanged.'
             : 'This removes the entry from your lore wiki, so future chapter prompts will no longer include it. Existing prose is unchanged.'}
         </p>
+      </Modal>
+
+      {/* Author notes */}
+      <Modal
+        open={notesOpen}
+        onClose={() => (!notesSaving ? setNotesOpen(false) : undefined)}
+        title="Author notes"
+        subtitle={`${project.title} · included in every new chapter prompt`}
+        size="md"
+        busy={notesSaving}
+        footer={
+          <>
+            <button type="button" className="btn btn-secondary" onClick={() => setNotesOpen(false)} disabled={notesSaving}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" onClick={() => void saveNotes()} disabled={notesSaving}>
+              {notesSaving ? <Spinner size={15} /> : <StickyNote size={15} aria-hidden />} Save notes
+            </button>
+          </>
+        }
+      >
+        <div className="modal-copy-stack">
+          <p className="modal-copy">
+            Write anything the writer must remember: names, rules, plot decisions, tone, scenes to include, or things to
+            avoid. Notes are saved with the project and included in every chapter and blueprint regeneration.
+          </p>
+          <div className="field">
+            <label className="label" htmlFor="author-notes">
+              Notes
+            </label>
+            <textarea
+              id="author-notes"
+              className="textarea"
+              rows={8}
+              maxLength={20000}
+              value={notesDraft}
+              onChange={(event) => setNotesDraft(event.target.value)}
+              placeholder="e.g. Mira never learns the truth until Chapter 18. Keep the lighthouse keeper's voice dry and practical. The river city smells of tar and wet wool."
+              disabled={notesSaving}
+            />
+            <p className="hint">
+              {notesDraft.length} / 20,000. You can edit notes while auto-write is running. Changes apply to chapters written
+              after you save.
+            </p>
+          </div>
+        </div>
       </Modal>
 
       <CharacterEditModal

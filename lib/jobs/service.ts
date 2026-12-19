@@ -5,12 +5,34 @@ import {
   listChapters,
   listCompletedChapters,
 } from '@/lib/db/chapters';
-import { createJob, getActiveJob, getJob, hasActiveJob, updateJob } from '@/lib/db/jobs';
+import {
+  appendJobEvent,
+  createJob,
+  getActiveJob,
+  getJob,
+  hasActiveJob,
+  retireAutoResumeJobs,
+  updateJob,
+} from '@/lib/db/jobs';
+import { getStoryBible } from '@/lib/db/story';
 import { nowIso } from '@/lib/db/index';
 import { ApiError } from '@/lib/api/helpers';
 import { getJobRunner, scheduleProjectJobs } from './runner';
 import { allChaptersCompleted } from '@/lib/pipeline/memory';
-import type { Job } from '@/lib/types';
+import type { Job, JobSource } from '@/lib/types';
+
+export interface TaskActor {
+  userId: string | null;
+  displayName: string;
+}
+
+const ACTOR_LABEL: Record<JobSource, string> = {
+  quick_start: 'one-prompt quick start',
+  workspace: 'workspace',
+  resync: 'memory re-sync',
+  system: 'background supervisor',
+  retry: 'automatic retry',
+};
 
 function progressPercent(done: number, total: number): number {
   if (total <= 0) return 0;
@@ -34,43 +56,70 @@ function assertNoActiveWork(projectId: string): void {
   }
 }
 
-export function startAutoWriteJob(projectId: string): Job {
+export function startAutoWriteJob(
+  projectId: string,
+  options: { actor?: TaskActor; source?: JobSource } = {},
+): Job {
   const project = getProject(projectId);
   if (!project) throw new ApiError(404, 'Project not found.');
   assertNoActiveWork(projectId);
-  if (project.status === 'draft' || project.status === 'planned') {
-    throw new ApiError(409, 'Approve the blueprint before starting auto-write.');
-  }
   const chapters = listChapters(projectId);
-  if (chapters.length === 0) throw new ApiError(409, 'This project has no planned chapters. Generate a blueprint first.');
-  if (chapters.some((c) => !c.beatSheet)) throw new ApiError(409, 'Every chapter needs a beat sheet before auto-write.');
-  if (allChaptersCompleted(projectId)) {
-    throw new ApiError(409, 'Every planned chapter is already complete. Export the manuscript or regenerate a chapter instead.');
+  const hasBlueprint =
+    Boolean(getStoryBible(projectId)) &&
+    chapters.length === project.targetChapters &&
+    chapters.every((c) => Boolean(c.beatSheet));
+
+  let nextChapterNumber = 1;
+  let total = project.targetChapters;
+  let completed = 0;
+
+  if (hasBlueprint) {
+    if (project.status === 'draft' || project.status === 'planned') {
+      throw new ApiError(409, 'Approve the blueprint before starting auto-write.');
+    }
+    if (allChaptersCompleted(projectId)) {
+      throw new ApiError(409, 'Every planned chapter is already complete. Export the manuscript or regenerate a chapter instead.');
+    }
+    const next = getNextIncompleteChapter(projectId);
+    if (!next) throw new ApiError(409, 'No chapters are left to write.');
+    nextChapterNumber = next.chapterNumber;
+    total = chapters.length;
+    completed = listCompletedChapters(projectId).length;
   }
-  const next = getNextIncompleteChapter(projectId);
-  if (!next) throw new ApiError(409, 'No chapters are left to write.');
-  const completed = listCompletedChapters(projectId).length;
-  const total = chapters.length;
+  // Without a complete blueprint the background job plans first (Stage 1), then writes every chapter.
+
+  const source: JobSource = options.source ?? 'workspace';
+  const actor = options.actor ?? { userId: null, displayName: 'Guest' };
 
   let job: Job;
   try {
+    retireAutoResumeJobs(projectId);
     job = createJob({
       projectId,
       type: 'auto_write',
       status: 'running',
-      currentChapter: next.chapterNumber,
+      currentChapter: nextChapterNumber,
       totalChapters: total,
       progress: progressPercent(completed, total),
+      requestedById: actor.userId,
+      source,
+      phase: 'queued',
     });
   } catch (error) {
     conflictFrom(error);
   }
+  appendJobEvent(
+    job.id,
+    projectId,
+    'created',
+    `Task requested by ${actor.displayName} from ${ACTOR_LABEL[source]}.`,
+  );
   setProjectStatus(projectId, 'writing');
   scheduleProjectJobs(projectId);
   return job;
 }
 
-export function startResyncJob(projectId: string): Job | null {
+export function startResyncJob(projectId: string, actor: TaskActor = { userId: null, displayName: 'Guest' }): Job | null {
   const project = getProject(projectId);
   if (!project) throw new ApiError(404, 'Project not found.');
   assertNoActiveWork(projectId);
@@ -81,6 +130,7 @@ export function startResyncJob(projectId: string): Job | null {
 
   let job: Job;
   try {
+    retireAutoResumeJobs(projectId);
     job = createJob({
       projectId,
       type: 'resync',
@@ -88,17 +138,30 @@ export function startResyncJob(projectId: string): Job | null {
       currentChapter: first.chapterNumber,
       totalChapters: completed.length,
       progress: 0,
+      requestedById: actor.userId,
+      source: 'resync',
+      phase: 'queued',
     });
   } catch (error) {
     conflictFrom(error);
   }
+  appendJobEvent(
+    job.id,
+    projectId,
+    'created',
+    `Memory re-sync requested by ${actor.displayName} from Chapter ${first.chapterNumber}.`,
+  );
   scheduleProjectJobs(projectId);
   return job;
 }
 
 export type JobAction = 'pause' | 'resume' | 'stop';
 
-export function controlJob(projectId: string, action: JobAction): Job {
+export function controlJob(
+  projectId: string,
+  action: JobAction,
+  actor: TaskActor = { userId: null, displayName: 'Guest' },
+): Job {
   const project = getProject(projectId);
   if (!project) throw new ApiError(404, 'Project not found.');
   const active = getActiveJob(projectId);
@@ -106,7 +169,9 @@ export function controlJob(projectId: string, action: JobAction): Job {
 
   if (action === 'pause') {
     if (active.status === 'running') {
-      updateJob(active.id, { status: 'paused' });
+      // A user pause turns autopilot off so the supervisor does not resume it.
+      updateJob(active.id, { status: 'paused', autoResume: false, phase: 'paused' });
+      appendJobEvent(active.id, projectId, 'paused', `Paused by ${actor.displayName}.`);
       if (active.type === 'auto_write' && !allChaptersCompleted(projectId)) {
         setProjectStatus(projectId, 'paused');
       }
@@ -116,10 +181,8 @@ export function controlJob(projectId: string, action: JobAction): Job {
 
   if (action === 'resume') {
     if (active.status === 'paused') {
-      if (active.type === 'auto_write' && (project.status === 'draft' || project.status === 'planned')) {
-        throw new ApiError(409, 'Approve the blueprint before resuming auto-write.');
-      }
-      updateJob(active.id, { status: 'running' });
+      updateJob(active.id, { status: 'running', autoResume: true, autoRetries: 0, phase: 'queued' });
+      appendJobEvent(active.id, projectId, 'resumed', `Resumed by ${actor.displayName}.`);
       if (active.type === 'auto_write') setProjectStatus(projectId, 'writing');
       scheduleProjectJobs(projectId);
     }
@@ -128,7 +191,8 @@ export function controlJob(projectId: string, action: JobAction): Job {
 
   // stop
   if (active.status === 'running' || active.status === 'paused') {
-    updateJob(active.id, { status: 'stopped', finishedAt: nowIso() });
+    updateJob(active.id, { status: 'stopped', autoResume: false, finishedAt: nowIso(), phase: 'stopped' });
+    appendJobEvent(active.id, projectId, 'stopped', `Stopped by ${actor.displayName}.`);
     // Abort an in-flight model call so the runner releases the project quickly.
     getJobRunner().abortJob(active.id);
     if (active.type === 'auto_write') {

@@ -9,7 +9,9 @@ export async function POST(request: Request): Promise<Response> {
   try {
     const body = await readJson(request);
     const parsed = brainstormRequestSchema.parse(body);
-    const config = parsed.modelConfig ? validateModelConfig(parsed.modelConfig) : defaultConfigForRequest();
+    const config = parsed.modelConfig
+      ? await validateModelConfig(parsed.modelConfig)
+      : await defaultConfigForRequest();
     const premise = await brainstormPremise({
       genre: parsed.genre,
       subGenre: parsed.subGenre,

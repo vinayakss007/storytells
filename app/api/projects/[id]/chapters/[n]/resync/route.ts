@@ -1,6 +1,7 @@
 import { handleRouteError, jsonOk, parseChapterNumber } from '@/lib/api/helpers';
 import { requireProject } from '@/lib/api/guards';
 import { startResyncJob } from '@/lib/jobs/service';
+import { getCurrentActor } from '@/lib/auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,7 +17,7 @@ export async function POST(_request: Request, { params }: Params): Promise<Respo
     const { id, n } = await params;
     parseChapterNumber(n);
     requireProject(id);
-    const job = startResyncJob(id);
+    const job = startResyncJob(id, await getCurrentActor());
     if (!job) {
       return jsonOk({ job: null, message: 'Story memory is already in sync.' });
     }

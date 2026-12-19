@@ -29,6 +29,10 @@
 .wizard-step-index { font-family: var(--font-serif); font-size: 0.84rem; font-weight: 700; color: var(--brass-2); border: 1px solid #e5d2b8; background: var(--brass-light); border-radius: 8px; padding: 4px 7px; line-height: 1; flex-shrink: 0; margin-top: 2px; }
 .wizard-section-head h2 { font-size: 1.38rem; margin: 0 0 4px; line-height: 1.2; }
 .wizard-section-head p { margin: 0; font-size: 0.84rem; color: var(--muted); line-height: 1.45; }
+.quick-start-card { border-color: #d9c7a8; background: linear-gradient(180deg, #fffdf8, #fbf5e8); box-shadow: 0 10px 28px rgba(112, 82, 42, 0.09); }
+.quick-start-card .wizard-section-head { border-bottom-color: #eadcc6; }
+.quick-start-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+.quick-start-hint { margin: 10px 0 0; }
 .wizard-card > .field, .wizard-card > .model-settings > .field { margin-top: 18px; }
 .wizard-card > .field:first-of-type { margin-top: 0; }
 .wizard-card > .alert + .field, .wizard-card > .alert { margin-top: 14px; }
@@ -167,6 +171,9 @@
 .advanced-details summary svg { transition: transform 0.15s; flex-shrink: 0; }
 .advanced-body { display: flex; flex-direction: column; gap: 14px; padding: 4px 0 16px; }
 .advanced-body .field { margin-top: 0; }
+.model-detect-row { display: flex; align-items: center; gap: 8px; }
+.model-detect-row .input { flex: 1; min-width: 0; }
+.model-detect-row .btn { flex-shrink: 0; }
 .pricing-note { margin: 0; }
 
 /* Generating state */

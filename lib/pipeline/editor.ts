@@ -2,7 +2,7 @@ import { getProject } from '@/lib/db/projects';
 import { getChapterByNumber } from '@/lib/db/chapters';
 import { getStoryBible } from '@/lib/db/story';
 import { recordUsage } from '@/lib/db/jobs';
-import { callText, type LLMUsage } from '@/lib/llm';
+import { callText, LLMError, type LLMUsage } from '@/lib/llm';
 import { demoBrainstorm, demoInlineEdit } from '@/lib/llm/demo';
 import {
   brainstormSystemPrompt,
@@ -56,7 +56,7 @@ export async function brainstormPremise(input: {
         seedIdea: input.seedIdea,
       }),
       temperature: 0.95,
-      maxTokens: 600,
+      maxTokens: capMaxTokens(input.config, 4000),
       stage: 'brainstorm',
       demo: () =>
         demoBrainstorm({
@@ -71,6 +71,7 @@ export async function brainstormPremise(input: {
     if (!text) throw new Error('The model returned an empty premise. Try again.');
     return text;
   } catch (error) {
+    if (error instanceof LLMError) throw error;
     throw new Error(`Premise brainstorm failed: ${errorMessage(error)}`);
   }
 }

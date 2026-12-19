@@ -1,4 +1,5 @@
 import type { ChapterContext, ContinuityIssue, ModelConfig, Project } from '@/lib/types';
+import { outputBudget } from '@/lib/llm/limits';
 
 // The four pipeline system prompts follow the product specification. Placeholders are
 // filled at call time so every chapter is generated against the same contract.
@@ -25,7 +26,8 @@ Point of view: ${project.pov}
 Tense: ${project.tense}
 Target chapters: ${project.targetChapters}
 Target words per chapter: ${project.wordsPerChapter}
-Premise: ${project.premise}
+Premise: ${project.premise}${project.notes?.trim() ? `
+Author notes (follow these): ${project.notes.trim()}` : ''}
 
 REQUIRED JSON SHAPE
 {
@@ -150,6 +152,48 @@ function renderRollingMemory(context: ChapterContext): string {
     .join('\n\n');
 }
 
+function renderBookGuide(context: ChapterContext): string {
+  const guide = context.bookGuide;
+  const outline = context.storyBible.plotOutline;
+  const lines: string[] = [`Position: ${guide.position}`];
+  lines.push(
+    [
+      'WHOLE-BOOK OUTLINE:',
+      `Setup: ${outline.setup}`,
+      `Inciting incident: ${outline.inciting_incident}`,
+      `Rising action: ${outline.rising_action}`,
+      `Midpoint twist: ${outline.midpoint_twist}`,
+      `Dark night of the soul: ${outline.dark_night_of_the_soul}`,
+      `Climax: ${outline.climax}`,
+      `Resolution: ${outline.resolution}`,
+    ].join('\n'),
+  );
+  if (outline.subplots?.length) {
+    lines.push(`SUBPLOTS:\n${outline.subplots.map((s) => `- ${s.title}: ${s.description}`).join('\n')}`);
+  }
+  if (outline.chekhovs_guns?.length) {
+    lines.push(
+      `CHEKHOV'S GUNS (plant early, pay off as planned):\n${outline.chekhovs_guns.map((c) => `- ${c.item} — setup: ${c.setup} | payoff: ${c.payoff}`).join('\n')}`,
+    );
+  }
+  if (guide.recentAdditions.length) {
+    const count = guide.recentAdditions.length;
+    lines.push(
+      `GUIDE ADDITIONS FROM THE LAST ${count === 1 ? 'CHAPTER' : `${count} CHAPTERS`} (keep these facts, promises, and shifts consistent):\n${guide.recentAdditions
+        .map((r) => `Chapter ${r.chapterNumber} — ${r.title}:\n${r.additions.map((a) => `- ${a}`).join('\n')}`)
+        .join('\n')}`,
+    );
+  } else {
+    lines.push('GUIDE ADDITIONS FROM EARLIER CHAPTERS: (none yet)');
+  }
+  lines.push(
+    context.chapter.number > 1
+      ? `NEXT STEP CARRIED FROM CHAPTER ${context.chapter.number - 1}: ${guide.previousSeed || '(none recorded — follow the chapter beat sheet)'}`
+      : 'NEXT STEP CARRIED FROM THE PREVIOUS CHAPTER: (this is Chapter 1 — follow the chapter beat sheet)',
+  );
+  return lines.join('\n\n');
+}
+
 function renderThreads(context: ChapterContext): string {
   if (!context.openPlotThreads.length) return '(No open plot threads.)';
   return context.openPlotThreads
@@ -167,14 +211,18 @@ function renderLore(context: ChapterContext): string {
     .join('\n');
 }
 
-export function writingUserPrompt(context: ChapterContext): string {
+function writingContextParts(context: ChapterContext): string[] {
   const { project, chapter } = context;
   const parts: string[] = [];
   parts.push(`=== GLOBAL STORY BIBLE & STYLE GUIDELINES ===\n${renderStoryBible(context)}`);
   parts.push(`=== ACTIVE CHARACTERS (LATEST STATES AFTER CHAPTER ${chapter.number - 1}) ===\n${renderCharacters(context)}`);
   parts.push(`=== ROLLING STORY MEMORY (CHAPTERS 1–${chapter.number - 1}) ===\n${renderRollingMemory(context)}`);
+  parts.push(`=== BOOK GUIDE (WHOLE-BOOK CHART) ===\n${renderBookGuide(context)}`);
   parts.push(`=== OPEN PLOT THREADS ===\n${renderThreads(context)}`);
   parts.push(`=== RELEVANT LORE ENTRIES ===\n${renderLore(context)}`);
+  if (context.project.notes?.trim()) {
+    parts.push(`=== AUTHOR NOTES (always follow these while writing) ===\n${context.project.notes.trim()}`);
+  }
   parts.push(
     chapter.number > 1
       ? `=== EXACT FINAL 600 WORDS OF CHAPTER ${chapter.number - 1} (continue seamlessly from this prose) ===\n${context.previousChapter.final_600_words || '(empty)'}`
@@ -187,10 +235,42 @@ export function writingUserPrompt(context: ChapterContext): string {
   if (context.instructions) {
     parts.push(`=== AUTHOR DIRECTION FOR THIS REGENERATION ===\n${context.instructions}`);
   }
+  return parts;
+}
+
+export function writingUserPrompt(context: ChapterContext): string {
+  const { chapter } = context;
+  const parts = writingContextParts(context);
   parts.push(
     `Write the complete prose of Chapter ${chapter.number} now. Begin exactly where Chapter ${chapter.number - 1} ended. Output ONLY the chapter prose—no title, no heading, no notes.`,
   );
   return parts.join('\n\n');
+}
+
+/** System prompt for the automatic length top-up pass (used when a live model writes short). */
+export function expansionSystemPrompt(project: Project, chapterNumber: number): string {
+  const target = project.wordsPerChapter;
+  const max = Math.round(target * 1.1);
+  return `You are a master fiction editor revising Chapter ${chapterNumber} of ${project.targetChapters} in a ${project.genre} novel.
+The chapter draft is complete but below its required length. Expand it to the target length WITHOUT changing the story.
+HARD REQUIREMENTS
+- The revised complete chapter must be at least ${target} words and no more than ${max} words. Count your words before you finish.
+- Keep every existing plot event, beat, character action, fact, and the planned ending hook. Do not cut or compress existing material.
+- Do not add new plot events that change continuity, contradict the Story Bible, or change what characters know.
+- Deepen existing scenes with sensory detail, interiority, sharper dialogue, and smoother transitions.
+- Keep the same POV, tense, voice, and chapter opening.
+- Output ONLY the complete revised chapter prose—no title, no heading, no notes.`;
+}
+
+export function expansionUserPrompt(context: ChapterContext, prose: string, currentWords: number): string {
+  const { project, chapter } = context;
+  const target = project.wordsPerChapter;
+  const max = Math.round(target * 1.1);
+  return [
+    ...writingContextParts(context),
+    `=== COMPLETE CURRENT DRAFT (${currentWords} words; target ${target} words) ===\n${prose}`,
+    `=== LENGTH REVISION TASK ===\nRevise the complete draft above into the final Chapter ${chapter.number}. It must be at least ${target} words (target range ${target}–${max}). Keep every existing event and the ending hook. Deepen scenes with sensory detail, interiority, and dialogue. Output ONLY the complete revised chapter prose—no title, no heading, no notes.`,
+  ].join('\n\n');
 }
 
 export function auditSystemPrompt(chapterNumber: number): string {
@@ -273,6 +353,8 @@ export function memorySystemPrompt(chapterNumber: number): string {
 4. \`new_lore\`: Any new names, places, objects, dates, or rules introduced.
 5. \`plot_threads_opened\`: New mysteries, promises, or conflicts introduced.
 6. \`plot_threads_resolved\`: IDs of open plot threads resolved in this chapter.
+7. \`guide_additions\`: 1–5 short factual bullets that update the whole-book guide — new commitments, promises, threads, and character shifts later chapters must honor. Do not repeat the chapter summary.
+8. \`next_chapter_seed\`: 1–3 sentences stating the exact handoff point for the next chapter. It must agree with the next chapter's planned beat sheet. For the final chapter, return an empty string.
 
 Return strict JSON with this exact shape:
 {
@@ -293,7 +375,9 @@ Return strict JSON with this exact shape:
   ],
   "new_lore": [{ "category": "fact|object|event|location|rule", "title": "string", "details": "string" }],
   "plot_threads_opened": [{ "title": "string", "description": "string", "target_resolution_chapter": 12 }],
-  "plot_threads_resolved": ["exact thread id from the open threads list"]
+  "plot_threads_resolved": ["exact thread id from the open threads list"],
+  "guide_additions": ["short bullet for the whole-book guide"],
+  "next_chapter_seed": "1-3 sentences handing off to the next chapter"
 }
 Rules:
 - Use the exact character_id and exact thread ids supplied. Never invent ids.
@@ -330,11 +414,15 @@ export function memoryUserPrompt(input: {
   }>;
   loreTitles: string[];
   beatSheet: unknown;
+  nextChapterBeatSheet: unknown;
 }): string {
   return `FINALIZED CHAPTER ${input.chapterNumber}: "${input.chapterTitle}" of "${input.project.title}"
 
 === PLANNED BEAT SHEET (for reference only; trust the prose) ===
 ${JSON.stringify(input.beatSheet, null, 2)}
+
+=== NEXT CHAPTER PLANNED BEAT SHEET (make next_chapter_seed agree with it) ===
+${input.nextChapterBeatSheet ? JSON.stringify(input.nextChapterBeatSheet, null, 2) : '(none — this is the final chapter; return next_chapter_seed as an empty string)'}
 
 === CHARACTERS (current state BEFORE this chapter) ===
 ${JSON.stringify(input.characters, null, 2)}
@@ -456,15 +544,13 @@ export function writingTemperature(config: ModelConfig): number {
 }
 
 export function capMaxTokens(config: ModelConfig, desired: number): number {
-  const cap = Number(config.maxOutputTokens || 16000);
-  const safeCap = Number.isFinite(cap) && cap > 0 ? Math.min(cap, 64000) : 16000;
-  return Math.min(safeCap, Math.max(256, Math.round(desired)));
+  return Math.min(outputBudget(config), Math.max(256, Math.round(desired)));
 }
 
 export function maxTokensForBlueprint(project: Project): number {
-  return Math.min(project.modelConfig.maxOutputTokens || 16000, Math.max(6000, project.targetChapters * 450));
+  return Math.min(outputBudget(project.modelConfig), Math.max(6000, project.targetChapters * 450));
 }
 
 export function maxTokensForChapter(project: Project): number {
-  return Math.min(project.modelConfig.maxOutputTokens || 16000, Math.max(3000, Math.ceil(project.wordsPerChapter * 1.8) + 600));
+  return Math.min(outputBudget(project.modelConfig), Math.max(3000, Math.ceil(project.wordsPerChapter * 1.8) + 600));
 }

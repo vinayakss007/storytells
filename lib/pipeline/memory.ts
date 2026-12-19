@@ -380,6 +380,7 @@ export async function extractChapterMemory(options: ExtractMemoryOptions): Promi
   );
   const loreTitles = listLoreEntries(project.id).map((l) => l.title);
   const bible = getStoryBible(project.id);
+  const nextChapter = getChapterByNumber(project.id, chapter.chapterNumber + 1);
   const model = modelForStage(project.modelConfig, 'memory');
 
   const onUsage = (usage: LLMUsage) => {
@@ -427,6 +428,7 @@ export async function extractChapterMemory(options: ExtractMemoryOptions): Promi
       })),
       loreTitles,
       beatSheet: chapter.beatSheet,
+      nextChapterBeatSheet: nextChapter?.beatSheet ?? null,
     }),
     schema: memoryExtractionSchema,
     temperature: 0.2,
@@ -452,6 +454,7 @@ export async function extractChapterMemory(options: ExtractMemoryOptions): Promi
         threads: openThreads,
         loreTitles,
         content,
+        nextBeatSheet: nextChapter?.beatSheet ?? null,
       }),
   });
 
@@ -467,6 +470,9 @@ export async function extractChapterMemory(options: ExtractMemoryOptions): Promi
     new_lore: result.data.new_lore || [],
     plot_threads_opened: result.data.plot_threads_opened || [],
     plot_threads_resolved: result.data.plot_threads_resolved || [],
+    guide_additions: (result.data.guide_additions || []).slice(0, 5),
+    next_chapter_seed:
+      chapter.chapterNumber >= project.targetChapters ? '' : result.data.next_chapter_seed?.trim() || '',
   };
   return extraction;
 }

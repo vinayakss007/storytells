@@ -10,6 +10,7 @@ import {
 } from '@/lib/db/chapters';
 import { touchProject } from '@/lib/db/projects';
 import { startResyncJob } from '@/lib/jobs/service';
+import { getCurrentActor } from '@/lib/auth';
 import type { Job } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -52,7 +53,7 @@ export async function POST(_request: Request, { params }: Params): Promise<Respo
     let job: Job | null = null;
     let warning: string | null = null;
     try {
-      job = startResyncJob(id);
+      job = startResyncJob(id, await getCurrentActor());
     } catch (error) {
       warning =
         error instanceof ApiError

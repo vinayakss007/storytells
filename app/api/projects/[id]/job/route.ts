@@ -4,6 +4,7 @@ import { jobActionSchema } from '@/lib/api/validation';
 import { getActiveJob, getLatestJob, getProjectUsage } from '@/lib/db/jobs';
 import { getJobRunner } from '@/lib/jobs/runner';
 import { controlJob } from '@/lib/jobs/service';
+import { getCurrentActor } from '@/lib/auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -33,7 +34,8 @@ export async function POST(request: Request, { params }: Params): Promise<Respon
     requireProject(id);
     const body = await readJson(request);
     const parsed = jobActionSchema.parse(body);
-    const job = controlJob(id, parsed.action);
+    const actor = await getCurrentActor();
+    const job = controlJob(id, parsed.action, actor);
     if (!job) throw new ApiError(500, 'The job could not be updated.');
     return jsonOk({ job, activeJob: getActiveJob(id) });
   } catch (error) {

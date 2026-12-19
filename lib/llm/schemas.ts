@@ -289,6 +289,21 @@ export const memoryExtractionSchema = z.object({
     .max(8)
     .default([]),
   plot_threads_resolved: stringArray.default([]),
+  // Whole-book guide updates. Missing or oversized values are normalized, not rejected.
+  guide_additions: z.preprocess(
+    (value) =>
+      Array.isArray(value)
+        ? value
+            .filter((v) => typeof v === 'string' && v.trim())
+            .map((v) => (v as string).trim().slice(0, 300))
+            .slice(0, 5)
+        : [],
+    z.array(z.string()).max(5),
+  ),
+  next_chapter_seed: z.preprocess(
+    (value) => (typeof value === 'string' ? value.trim().slice(0, 600) : ''),
+    z.string().max(600),
+  ),
 });
 
 export type BlueprintParsed = z.infer<typeof blueprintBaseSchema>;

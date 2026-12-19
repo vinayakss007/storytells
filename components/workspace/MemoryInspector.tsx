@@ -9,6 +9,7 @@ import {
   History,
   RefreshCw,
   ShieldCheck,
+  SpellCheck,
   Sparkles,
   XCircle,
 } from 'lucide-react';
@@ -24,12 +25,13 @@ import type {
   ProjectOverview,
 } from '@/lib/types';
 import { cn, formatDateTime, formatNumber, relativeTime, titleCase } from '@/lib/utils';
+import { analyzeManuscript, type ReviewIssue, type ReviewWord } from '@/lib/review';
 import { Modal } from '@/components/Modal';
 import { Spinner } from '@/components/Spinner';
 import { StatusBadge } from '@/components/StatusBadge';
 import type { StreamState } from './types';
 
-type RightTab = 'memory' | 'audit' | 'history';
+type RightTab = 'memory' | 'audit' | 'review' | 'history';
 
 const LORE_LABEL: Record<LoreCategory, string> = {
   fact: 'Fact',
@@ -64,6 +66,8 @@ export function MemoryInspector({
   overview,
   jobActive,
   streaming,
+  draftContent,
+  onShowInEditor,
   onRestoreVersion,
   restoreBusy,
 }: {
@@ -73,6 +77,8 @@ export function MemoryInspector({
   overview: ProjectOverview;
   jobActive: boolean;
   streaming: StreamState | null;
+  draftContent: string;
+  onShowInEditor: (range: { from: number; to: number }) => void;
   onRestoreVersion: (versionId: string) => Promise<boolean>;
   restoreBusy: boolean;
 }) {
@@ -119,6 +125,15 @@ export function MemoryInspector({
         <button
           type="button"
           role="tab"
+          aria-selected={tab === 'review'}
+          className={cn('pane-tab', tab === 'review' && 'active')}
+          onClick={() => setTab('review')}
+        >
+          <SpellCheck size={16} aria-hidden /> <span>Review</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={tab === 'history'}
           className={cn('pane-tab', tab === 'history' && 'active')}
           onClick={() => setTab('history')}
@@ -146,6 +161,10 @@ export function MemoryInspector({
             chapterNumber={chapterNumber}
             streaming={streaming && streaming.chapterNumber === chapterNumber ? streaming : null}
           />
+        ) : null}
+
+        {tab === 'review' ? (
+          <ReviewTab chapterNumber={chapterNumber} content={draftContent} onShowInEditor={onShowInEditor} />
         ) : null}
 
         {tab === 'history' ? (
@@ -397,6 +416,44 @@ function MemoryTab({
 
             <details className="ctx-details">
               <summary>
+                <span>Book guide</span>
+                <span className="ctx-count">{context.bookGuide?.recentAdditions.length ?? 0} recent</span>
+              </summary>
+              <div className="ctx-body">
+                {context.bookGuide ? (
+                  <>
+                    <p className="ctx-help">{context.bookGuide.position}</p>
+                    {context.bookGuide.recentAdditions.length === 0 ? (
+                      <p className="ctx-empty">No guide additions from the last 3 chapters yet.</p>
+                    ) : (
+                      context.bookGuide.recentAdditions.map((item) => (
+                        <div key={item.chapterNumber} className="ctx-summary">
+                          <strong>
+                            Ch. {item.chapterNumber} · {item.title}
+                          </strong>
+                          <ul className="ctx-list">
+                            {item.additions.map((addition, i) => (
+                              <li key={i}>{addition}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))
+                    )}
+                    {context.bookGuide.previousSeed ? (
+                      <div className="ctx-summary">
+                        <strong>Next step carried from Chapter {context.chapter.number - 1}</strong>
+                        <p>{context.bookGuide.previousSeed}</p>
+                      </div>
+                    ) : null}
+                  </>
+                ) : (
+                  <p className="ctx-empty">This stored packet was created before the book guide existed.</p>
+                )}
+              </div>
+            </details>
+
+            <details className="ctx-details">
+              <summary>
                 <span>Rolling story memory</span>
                 <span className="ctx-count">{context.rollingMemory.length}</span>
               </summary>
@@ -522,6 +579,18 @@ function MemoryTab({
               </div>
             </details>
 
+            {context.project.notes?.trim() ? (
+              <details className="ctx-details" open>
+                <summary>
+                  <span>Author notes</span>
+                  <span className="ctx-count">included</span>
+                </summary>
+                <div className="ctx-body">
+                  <p className="ctx-instructions">{context.project.notes}</p>
+                </div>
+              </details>
+            ) : null}
+
             {context.instructions ? (
               <details className="ctx-details" open>
                 <summary>
@@ -588,11 +657,14 @@ function formatUpdateUpdate(update: CharacterUpdate) {
 }
 
 function MemoryDiffView({ diff }: { diff: MemoryExtraction }) {
+  const guideAdditions = diff.guide_additions ?? [];
   const hasAny =
     diff.character_updates.length > 0 ||
     diff.new_lore.length > 0 ||
     diff.plot_threads_opened.length > 0 ||
-    diff.plot_threads_resolved.length > 0;
+    diff.plot_threads_resolved.length > 0 ||
+    guideAdditions.length > 0 ||
+    Boolean(diff.next_chapter_seed);
 
   return (
     <div className="diff-view">
@@ -606,6 +678,24 @@ function MemoryDiffView({ diff }: { diff: MemoryExtraction }) {
       </div>
 
       {!hasAny ? <p className="inspector-empty">No character, lore, or thread changes were extracted.</p> : null}
+
+      {guideAdditions.length > 0 ? (
+        <div className="diff-block">
+          <span className="eyebrow">Guide additions · {guideAdditions.length}</span>
+          <ul className="ctx-list">
+            {guideAdditions.map((addition, i) => (
+              <li key={i}>{addition}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {diff.next_chapter_seed ? (
+        <div className="diff-block">
+          <span className="eyebrow">Next chapter seed</span>
+          <p>{diff.next_chapter_seed}</p>
+        </div>
+      ) : null}
 
       {diff.character_updates.length > 0 ? (
         <div className="diff-block">
@@ -724,8 +814,13 @@ function AuditTab({
             <h3 className="serif">Audit report</h3>
           </div>
           {report ? (
-            <span className={cn('badge', report.passed ? 'badge-green' : 'badge-red')}>
-              {report.passed ? 'Passed' : 'Needs attention'}
+            <span
+              className={cn(
+                'badge',
+                report.audit_error ? 'badge-amber' : report.passed ? 'badge-green' : 'badge-red',
+              )}
+            >
+              {report.audit_error ? 'Audit unavailable' : report.passed ? 'Passed' : 'Needs attention'}
             </span>
           ) : streaming ? (
             <span className="badge badge-amber">Running live</span>
@@ -762,32 +857,46 @@ function AuditTab({
           <>
             <div className="audit-overview">
               <div className="audit-verdict">
-                {report.passed ? (
+                {report.audit_error ? (
+                  <AlertTriangle size={20} aria-hidden />
+                ) : report.passed ? (
                   <CheckCircle2 size={20} aria-hidden />
                 ) : (
                   <XCircle size={20} aria-hidden />
                 )}
                 <div>
                   <strong>
-                    {report.passed
-                      ? 'Continuity checks passed'
-                      : `${report.unresolved_critical ?? report.issues.filter((i) => i.severity === 'critical').length} unresolved critical issue${
-                          (report.unresolved_critical ?? report.issues.filter((i) => i.severity === 'critical').length) === 1 ? '' : 's'
-                        }`}
+                    {report.audit_error
+                      ? 'Continuity audit could not complete'
+                      : report.passed
+                        ? 'Continuity checks passed'
+                        : `${report.unresolved_critical ?? report.issues.filter((i) => i.severity === 'critical').length} unresolved critical issue${
+                            (report.unresolved_critical ?? report.issues.filter((i) => i.severity === 'critical').length) === 1 ? '' : 's'
+                          }`}
                   </strong>
                   <span>
-                    {report.audit_passes ? `${report.audit_passes} audit pass${report.audit_passes > 1 ? 'es' : ''}` : 'Audited'}
-                    {report.rewrite_attempts ? ` · ${report.rewrite_attempts} targeted rewrite${report.rewrite_attempts > 1 ? 's' : ''}` : ' · no rewrite needed'}
+                    {report.audit_error
+                      ? 'The chapter was saved without a completed audit.'
+                      : `${report.audit_passes ? `${report.audit_passes} audit pass${report.audit_passes > 1 ? 'es' : ''}` : 'Audited'}${
+                          report.rewrite_attempts
+                            ? ` · ${report.rewrite_attempts} targeted rewrite${report.rewrite_attempts > 1 ? 's' : ''}`
+                            : ' · no rewrite needed'
+                        }`}
                   </span>
                 </div>
               </div>
-              {report.initial_passed === false && report.passed ? (
+              {report.audit_error ? (
+                <p className="audit-fixed-note">
+                  <AlertTriangle size={14} aria-hidden /> {report.audit_error}
+                </p>
+              ) : null}
+              {!report.audit_error && report.initial_passed === false && report.passed ? (
                 <p className="audit-fixed-note">
                   <Sparkles size={14} aria-hidden /> The first pass flagged critical issues. A targeted rewrite fixed them before
                   the chapter was finalized.
                 </p>
               ) : null}
-              {report.initial_passed === false && !report.passed ? (
+              {!report.audit_error && report.initial_passed === false && !report.passed ? (
                 <p className="audit-fixed-note">
                   <AlertTriangle size={14} aria-hidden /> Critical issues remain after the automatic rewrite. Review the passages
                   below, edit them by hand, or regenerate the chapter with direction.
@@ -801,7 +910,9 @@ function AuditTab({
             </div>
             {report.issues.length === 0 ? (
               <p className="inspector-empty">
-                No plot holes, knowledge leaks, timeline slips, world-rule breaks, or tone problems were found in this chapter.
+                {report.audit_error
+                  ? 'The audit did not complete, so no issues are available for this chapter.'
+                  : 'No plot holes, knowledge leaks, timeline slips, world-rule breaks, or tone problems were found in this chapter.'}
               </p>
             ) : (
               <div className="issue-list">
@@ -864,6 +975,182 @@ function AuditTab({
         ) : null}
       </div>
     </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Review tab — free, offline style and readability check
+// ---------------------------------------------------------------------------
+
+function ReviewTab({
+  chapterNumber,
+  content,
+  onShowInEditor,
+}: {
+  chapterNumber: number;
+  content: string;
+  onShowInEditor: (range: { from: number; to: number }) => void;
+}) {
+  const report = useMemo(() => analyzeManuscript(content), [content]);
+  const hasText = Boolean(content.trim());
+  const dialoguePct = report.words > 0 ? Math.round((report.dialogueWords / report.words) * 100) : 0;
+
+  return (
+    <div className="inspector-tab">
+      <div className="inspector-section">
+        <div className="section-row-head">
+          <div>
+            <span className="eyebrow">Free review tools · offline</span>
+            <h3 className="serif">Style &amp; readability</h3>
+          </div>
+          <span className="badge badge-green">No key needed</span>
+        </div>
+        <p className="inspector-note">
+          Checks run in your browser on the text in the editor, including unsaved changes. No API key, no AI call, and no text
+          leaves this machine.
+        </p>
+
+        {!hasText ? (
+          <p className="inspector-empty">This chapter has no text yet. Write or generate prose to see style checks.</p>
+        ) : (
+          <>
+            <div className="review-score-card">
+              <div className="review-score-main">
+                <strong>{report.flesch}</strong>
+                <span>Flesch reading ease</span>
+              </div>
+              <div className="review-score-side">
+                <span className="badge badge-blue">{report.readabilityLabel}</span>
+                <span>Grade level {report.grade}</span>
+                <span>{report.avgSentenceWords} words per sentence</span>
+              </div>
+            </div>
+
+            <div className="ctx-stats">
+              <div>
+                <strong>{formatNumber(report.words)}</strong>
+                <span>Words</span>
+              </div>
+              <div>
+                <strong>{formatNumber(report.sentences)}</strong>
+                <span>Sentences</span>
+              </div>
+              <div>
+                <strong>{formatNumber(report.paragraphs)}</strong>
+                <span>Paragraphs</span>
+              </div>
+              <div>
+                <strong>{dialoguePct}%</strong>
+                <span>Dialogue</span>
+              </div>
+            </div>
+            <p className="review-meta">
+              {formatNumber(report.characters)} characters · about {report.readingMinutes} min read · {report.totalIssues} style flag
+              {report.totalIssues === 1 ? '' : 's'}
+            </p>
+
+            {report.groups
+              .filter((group) => group.total > 0)
+              .map((group) => (
+                <details key={group.kind} className="ctx-details">
+                  <summary>
+                    <span>{group.label}</span>
+                    <span className="ctx-count">{group.total}</span>
+                  </summary>
+                  <div className="ctx-body">
+                    <p className="ctx-help">{group.hint}</p>
+                    {group.issues.map((issue, index) => (
+                      <ReviewIssueRow key={`${group.kind}-${index}`} issue={issue} onShow={onShowInEditor} />
+                    ))}
+                    {group.total > group.issues.length ? (
+                      <p className="ctx-help">Showing {group.issues.length} of {group.total}. Fix these and run the check again.</p>
+                    ) : null}
+                  </div>
+                </details>
+              ))}
+
+            {report.totalIssues === 0 ? (
+              <p className="review-clean">
+                <CheckCircle2 size={14} aria-hidden /> No long-sentence, passive-voice, cliché, or spacing flags in Chapter {chapterNumber}.
+              </p>
+            ) : null}
+
+            <ReviewWordList
+              title="Overused words"
+              hint="Content words used 3 or more times. Check for echoes and repetition."
+              words={report.repeated}
+              onShow={onShowInEditor}
+            />
+            <ReviewWordList
+              title="Adverbs (-ly)"
+              hint="Adverbs are not wrong, but strong verbs often read better."
+              words={report.adverbs}
+              onShow={onShowInEditor}
+            />
+            <ReviewWordList
+              title="Filter words"
+              hint="Words like “felt”, “saw”, and “just” can weaken deep point of view."
+              words={report.filters}
+              onShow={onShowInEditor}
+            />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ReviewIssueRow({ issue, onShow }: { issue: ReviewIssue; onShow: (range: { from: number; to: number }) => void }) {
+  return (
+    <div className="review-issue">
+      <div className="review-issue-head">
+        <span className="review-issue-label">{issue.label}</span>
+        <button type="button" className="review-jump" onClick={() => onShow({ from: issue.from, to: issue.to })}>
+          Show in editor
+        </button>
+      </div>
+      <p className="review-excerpt">{issue.excerpt}</p>
+      <p className="review-message">{issue.message}</p>
+    </div>
+  );
+}
+
+function ReviewWordList({
+  title,
+  hint,
+  words,
+  onShow,
+}: {
+  title: string;
+  hint: string;
+  words: ReviewWord[];
+  onShow: (range: { from: number; to: number }) => void;
+}) {
+  if (words.length === 0) return null;
+  return (
+    <details className="ctx-details">
+      <summary>
+        <span>{title}</span>
+        <span className="ctx-count">{words.length}</span>
+      </summary>
+      <div className="ctx-body">
+        <p className="ctx-help">{hint}</p>
+        <div className="review-word-list">
+          {words.map((item) => (
+            <button
+              key={item.word}
+              type="button"
+              className="review-word-chip"
+              onClick={() => onShow({ from: item.from, to: item.to })}
+              title={`Show the first “${item.word}” in the editor`}
+            >
+              <span>{item.word}</span>
+              <strong>{item.count}</strong>
+            </button>
+          ))}
+        </div>
+      </div>
+    </details>
   );
 }
 

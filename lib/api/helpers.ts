@@ -3,6 +3,7 @@ import { ZodError } from 'zod';
 import { LLMError } from '@/lib/llm';
 import { ExportError } from '@/lib/export/data';
 import { ContextError } from '@/lib/pipeline/context';
+import { PreviousWorkError } from '@/lib/pipeline/preflight';
 import { BlueprintError } from '@/lib/pipeline/blueprint';
 
 export class ApiError extends Error {
@@ -53,6 +54,9 @@ export function handleRouteError(error: unknown): NextResponse {
   }
   if (error instanceof BlueprintError || error instanceof ContextError || error instanceof ExportError) {
     return jsonError(error.message, 400);
+  }
+  if (error instanceof PreviousWorkError) {
+    return jsonError(error.message, 409, { report: error.report });
   }
   if (error instanceof LLMError) {
     let status = 502;

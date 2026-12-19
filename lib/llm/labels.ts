@@ -2,6 +2,7 @@ const STAGE_LABELS: Record<string, string> = {
   brainstorm: 'Brainstorm',
   blueprint: 'Blueprint',
   writing: 'Writing',
+  expand: 'Length expansion',
   audit: 'Continuity audit',
   rewrite: 'Auto-fix rewrite',
   memory: 'Memory extraction',

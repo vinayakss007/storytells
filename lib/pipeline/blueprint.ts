@@ -93,7 +93,10 @@ function normalizeBlueprint(parsed: BlueprintParsed, project: Project): Blueprin
 }
 
 /** Call Stage 1 and persist the complete blueprint, replacing any earlier planned chapters. */
-export async function generateBlueprint(projectId: string): Promise<ProjectOverview> {
+export async function generateBlueprint(
+  projectId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<ProjectOverview> {
   const project = getProject(projectId);
   if (!project) throw new BlueprintError('Project not found.');
 
@@ -124,6 +127,7 @@ export async function generateBlueprint(projectId: string): Promise<ProjectOverv
     temperature: 0.3,
     maxTokens: maxTokensForBlueprint(project),
     stage: 'blueprint',
+    signal: options.signal,
     onUsage,
     demo: () => demoBlueprint(project),
   });

@@ -1,11 +1,32 @@
+import { randomUUID } from 'node:crypto';
 import { getDb, nowIso } from '@/lib/db/index';
 import { getProject, setProjectStatus } from '@/lib/db/projects';
+import { getStoryBible } from '@/lib/db/story';
 import type { ProjectStatus } from '@/lib/types';
-import { getFirstStaleChapter, listChapters, listCompletedChapters, getNextIncompleteChapter } from '@/lib/db/chapters';
-import { getJob, getNextRunningJob, updateJob } from '@/lib/db/jobs';
+import {
+  getChapterByNumber,
+  getFirstStaleChapter,
+  getNextIncompleteChapter,
+  listChapters,
+  listCompletedChapters,
+} from '@/lib/db/chapters';
+import {
+  appendJobEvent,
+  getJob,
+  getNextRunningJob,
+  heartbeatJob,
+  updateJob,
+  writeWorkerHeartbeat,
+} from '@/lib/db/jobs';
 import { runChapterPipeline } from '@/lib/pipeline/write';
+import { ensurePreviousWorkReady } from '@/lib/pipeline/preflight';
 import { allChaptersCompleted, replayMemoryRange } from '@/lib/pipeline/memory';
+import { approveBlueprint, generateBlueprint } from '@/lib/pipeline/blueprint';
 import type { Job } from '@/lib/types';
+
+const WORKER_TICK_MS = 10_000;
+const AUTO_RETRY_COOLDOWN_MS = 30_000;
+const MAX_AUTO_RETRIES = 5;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -21,6 +42,23 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+/** Retry delay that stops immediately when Stop aborts the job. */
+function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * In-process background job runner. Jobs are persisted in SQLite, so the queue
  * survives hot reloads (this instance lives on globalThis) and paused jobs can
@@ -29,6 +67,10 @@ function yieldToEventLoop(): Promise<void> {
 export class JobRunner {
   private activeProjects = new Set<string>();
   private controllers = new Map<string, AbortController>();
+  private supervisorTimer: ReturnType<typeof setInterval> | null = null;
+  private maintaining = false;
+  private readonly workerId = `${process.pid}-${randomUUID().slice(0, 8)}`;
+  private readonly startedAt = nowIso();
 
   /** True while a job for this project is executing (including during stop/abort cleanup). */
   isActive(projectId: string): boolean {
@@ -38,6 +80,109 @@ export class JobRunner {
   /** Abort the in-flight model call for a job (used by Stop). */
   abortJob(jobId: string): void {
     this.controllers.get(jobId)?.abort();
+  }
+
+  /** Persist worker liveness so the Tasks page can tell whether the background worker is online. */
+  private tick(): void {
+    writeWorkerHeartbeat({
+      workerId: this.workerId,
+      pid: process.pid,
+      startedAt: this.startedAt,
+      activeProjects: this.activeProjects.size,
+    });
+    this.maintainJobs();
+  }
+
+  /** Start the supervisor loop once per server process. */
+  startSupervisor(): void {
+    if (this.supervisorTimer) return;
+    console.log(`[jobs] background supervisor started (worker ${this.workerId}, pid ${process.pid}).`);
+    this.tick();
+    this.supervisorTimer = setInterval(() => this.tick(), WORKER_TICK_MS);
+    this.supervisorTimer.unref?.();
+  }
+
+  /**
+   * The supervisor keeps background work moving with no user action:
+   * - running jobs that lost their worker (for example after a hot reload) get a worker again;
+   * - autopilot jobs paused by a server restart resume automatically;
+   * - failed autopilot jobs are restarted a few times with a pause in between.
+   * Explicit Pause and Stop set auto_resume = 0, so the supervisor never overrides the user.
+   */
+  private maintainJobs(): void {
+    if (this.maintaining) return;
+    this.maintaining = true;
+    try {
+      const db = getDb();
+
+      const running = db.prepare(`SELECT id, project_id, type FROM jobs WHERE status = 'running'`).all() as unknown as Array<{
+        id: string;
+        project_id: string;
+        type: string;
+      }>;
+      for (const row of running) {
+        if (!this.activeProjects.has(row.project_id)) {
+          appendJobEvent(row.id, row.project_id, 'recovered', 'Background supervisor re-attached a worker to this running task.');
+          this.schedule(row.project_id);
+        }
+      }
+
+      const paused = db
+        .prepare(`SELECT id, project_id FROM jobs WHERE status = 'paused' AND auto_resume = 1`)
+        .all() as unknown as Array<{ id: string; project_id: string }>;
+      for (const row of paused) {
+        if (this.activeProjects.has(row.project_id)) continue;
+        updateJob(row.id, { status: 'running' });
+        appendJobEvent(row.id, row.project_id, 'auto_resumed', 'Resumed automatically by the background supervisor after a server restart.');
+        this.schedule(row.project_id);
+      }
+
+      const cutoff = new Date(Date.now() - AUTO_RETRY_COOLDOWN_MS).toISOString();
+      // Only retry jobs that are still marked auto_resume = 1. Failed jobs retired
+      // when a newer task starts must stay failed and never wake up again.
+      const failed = db
+        .prepare(
+          `SELECT id, project_id, auto_retries FROM jobs
+           WHERE status = 'failed' AND auto_resume = 1 AND updated_at <= ?`,
+        )
+        .all(cutoff) as unknown as Array<{ id: string; project_id: string; auto_retries: number }>;
+      for (const row of failed) {
+        if (Number(row.auto_retries) >= MAX_AUTO_RETRIES) {
+          // Give up automatic retries; leave the failed job for the user.
+          updateJob(row.id, { autoResume: false });
+          appendJobEvent(
+            row.id,
+            row.project_id,
+            'retry_exhausted',
+            `Automatic retry limit reached (${MAX_AUTO_RETRIES}). The task is waiting for a manual restart.`,
+          );
+          continue;
+        }
+        const active = db
+          .prepare(`SELECT 1 AS found FROM jobs WHERE project_id = ? AND status IN ('pending', 'running', 'paused') LIMIT 1`)
+          .get(row.project_id);
+        if (active) continue;
+        const nextAttempt = Number(row.auto_retries) + 1;
+        updateJob(row.id, {
+          status: 'running',
+          autoRetries: nextAttempt,
+          error: null,
+          finishedAt: null,
+          phase: 'queued',
+        });
+        appendJobEvent(
+          row.id,
+          row.project_id,
+          'retrying',
+          `Automatic retry ${nextAttempt} of ${MAX_AUTO_RETRIES} started by the background supervisor.`,
+        );
+        this.schedule(row.project_id);
+      }
+    } catch (error) {
+      console.error('[jobs] supervisor tick failed:', error);
+    } finally {
+      this.maintaining = false;
+    }
   }
 
   schedule(projectId: string): void {
@@ -69,6 +214,16 @@ export class JobRunner {
   }
 
   private async execute(job: Job): Promise<void> {
+    const heartbeat = setInterval(() => heartbeatJob(job.id, this.workerId), 10_000);
+    heartbeat.unref?.();
+    heartbeatJob(job.id, this.workerId);
+    updateJob(job.id, { workerId: this.workerId, heartbeatAt: nowIso() });
+    appendJobEvent(
+      job.id,
+      job.projectId,
+      'started',
+      `Background worker started ${job.type === 'auto_write' ? 'book creation' : 'memory re-sync'}.`,
+    );
     try {
       if (job.type === 'auto_write') {
         await this.executeAutoWrite(job);
@@ -81,7 +236,7 @@ export class JobRunner {
       if (wasStopped) {
         // Stop was requested. The pipeline has already restored a consistent chapter state.
         if (latest && latest.status !== 'stopped' && latest.status !== 'failed') {
-          updateJob(job.id, { status: 'stopped', finishedAt: nowIso() });
+          updateJob(job.id, { status: 'stopped', autoResume: false, finishedAt: nowIso(), phase: 'stopped' });
         }
         if (job.type === 'auto_write') {
           if (allChaptersCompleted(job.projectId)) setProjectStatus(job.projectId, 'completed');
@@ -91,12 +246,15 @@ export class JobRunner {
       }
       const message = errorMessage(error).slice(0, 2000);
       console.error(`[jobs] ${job.type} job ${job.id} failed:`, error);
-      updateJob(job.id, { status: 'failed', error: message, finishedAt: nowIso() });
+      updateJob(job.id, { status: 'failed', error: message, finishedAt: nowIso(), phase: 'failed' });
+      appendJobEvent(job.id, job.projectId, 'failed', `Task failed: ${message}`);
       if (job.type === 'auto_write') {
         // Keep the project resumable, and never mark a completed novel as paused.
         if (allChaptersCompleted(job.projectId)) setProjectStatus(job.projectId, 'completed');
         else setProjectStatus(job.projectId, 'paused');
       }
+    } finally {
+      clearInterval(heartbeat);
     }
   }
 
@@ -109,7 +267,15 @@ export class JobRunner {
       totalChapters: chapters.length || job.totalChapters,
       finishedAt: nowIso(),
       error: null,
+      autoResume: false,
+      phase: 'completed',
     });
+    appendJobEvent(
+      job.id,
+      job.projectId,
+      'completed',
+      `Book creation completed: all ${chapters.length} chapter${chapters.length === 1 ? '' : 's'} are written, audited, and saved.`,
+    );
     setProjectStatus(job.projectId, 'completed');
   }
 
@@ -118,63 +284,219 @@ export class JobRunner {
     const project = getProject(projectId);
     if (!project) throw new Error('Project not found.');
 
-    const chapters = listChapters(projectId);
-    const total = chapters.length || project.targetChapters;
-    if (chapters.length === 0) throw new Error('This project has no planned chapters. Generate a blueprint first.');
-    updateJob(job.id, { totalChapters: total });
-
     setProjectStatus(projectId, 'writing');
     const controller = new AbortController();
     this.controllers.set(job.id, controller);
 
     try {
+      // ---- Planning phase: build and approve the blueprint in the background ----
+      if (!this.hasCompleteBlueprint(projectId, project.targetChapters)) {
+        updateJob(job.id, { currentChapter: 1, totalChapters: project.targetChapters, progress: 0, phase: 'planning' });
+        appendJobEvent(
+          job.id,
+          projectId,
+          'phase',
+          `Stage 1: building the Story Bible, cast, plot threads, and ${project.targetChapters} chapter beats.`,
+        );
+        await this.planBlueprintWithRetries(job.id, projectId, controller.signal);
+        appendJobEvent(job.id, projectId, 'blueprint', 'Blueprint ready and auto-approved for continuous writing.');
+      }
+
+      const afterPlan = getJob(job.id);
+      if (!afterPlan || afterPlan.status !== 'running') {
+        // Pause or Stop arrived during planning. Keep the saved blueprint (if any) and stop here.
+        if (allChaptersCompleted(projectId)) this.markAutoWriteComplete(job);
+        else setProjectStatus(projectId, 'paused');
+        return;
+      }
+
+      const chapters = listChapters(projectId);
+      const total = chapters.length || project.targetChapters;
+      if (chapters.length === 0) throw new Error('This project has no planned chapters. Generate a blueprint first.');
+      updateJob(job.id, { totalChapters: total, phase: 'writing' });
+
+      // A complete blueprint draft (for example after a pause) is approved automatically by this job.
+      const refreshed = getProject(projectId);
+      if (refreshed && (refreshed.status === 'draft' || refreshed.status === 'planned')) {
+        approveBlueprint(projectId);
+      }
+
       // eslint-disable-next-line no-constant-condition
       while (true) {
-      const currentJob = getJob(job.id);
-      if (!currentJob || currentJob.status !== 'running') {
-        // A pause or stop was requested. If the last chapter finished in the meantime, close the job.
-        if (allChaptersCompleted(projectId)) this.markAutoWriteComplete(job);
-        break;
-      }
+        const currentJob = getJob(job.id);
+        if (!currentJob || currentJob.status !== 'running') {
+          // A pause or stop was requested. If the last chapter finished in the meantime, close the job.
+          if (allChaptersCompleted(projectId)) this.markAutoWriteComplete(job);
+          break;
+        }
 
-      const next = getNextIncompleteChapter(projectId);
-      if (!next) {
-        this.markAutoWriteComplete(job);
-        break;
-      }
+        const next = getNextIncompleteChapter(projectId);
+        if (!next) {
+          this.markAutoWriteComplete(job);
+          break;
+        }
 
-      const completedBefore = listCompletedChapters(projectId).length;
-      setProjectStatus(projectId, 'writing');
-      updateJob(job.id, {
-        currentChapter: next.chapterNumber,
-        totalChapters: total,
-        progress: progressPercent(completedBefore, total),
-      });
+        // ---- Previous-work check: verify every earlier chapter and its memory ----
+        const completedBefore = listCompletedChapters(projectId).length;
+        updateJob(job.id, { phase: 'checking_previous' });
+        if (next.chapterNumber > 1) {
+          await ensurePreviousWorkReady(projectId, next.chapterNumber, {
+            repair: true,
+            jobId: job.id,
+            signal: controller.signal,
+            shouldContinue: () => getJob(job.id)?.status === 'running',
+            onRepair: () => {
+              updateJob(job.id, { phase: 'repairing_memory' });
+            },
+          });
+          if (getJob(job.id)?.status !== 'running') {
+            if (allChaptersCompleted(projectId)) this.markAutoWriteComplete(job);
+            break;
+          }
+          const checkedCount = next.chapterNumber - 1;
+          appendJobEvent(
+            job.id,
+            projectId,
+            'preflight',
+            `Previous work check passed for ${checkedCount === 1 ? 'Chapter 1' : `Chapters 1–${checkedCount}`}: all complete and story memory is current.`,
+          );
+        } else {
+          appendJobEvent(
+            job.id,
+            projectId,
+            'preflight',
+            'Previous work check passed: this is Chapter 1, so there are no earlier chapters to verify.',
+          );
+        }
 
-      await runChapterPipeline(projectId, next.chapterNumber, {
-        mode: 'write',
-        jobId: job.id,
-        versionLabel: 'Auto-written draft',
-        signal: controller.signal,
-      });
+        setProjectStatus(projectId, 'writing');
+        updateJob(job.id, {
+          currentChapter: next.chapterNumber,
+          totalChapters: total,
+          progress: progressPercent(completedBefore, total),
+          phase: 'writing_chapter',
+        });
+        appendJobEvent(
+          job.id,
+          projectId,
+          'writing',
+          `Writing Chapter ${next.chapterNumber} of ${total}: “${next.title}”.`,
+        );
 
-      const completedAfter = listCompletedChapters(projectId).length;
-      updateJob(job.id, {
-        currentChapter: next.chapterNumber,
-        progress: progressPercent(completedAfter, total),
-      });
+        await this.writeChapterWithRetries(job.id, projectId, next.chapterNumber, controller.signal);
 
-      if (allChaptersCompleted(projectId)) {
-        this.markAutoWriteComplete(job);
-        break;
-      }
+        const completedAfter = listCompletedChapters(projectId).length;
+        const chapter = getChapterByNumber(projectId, next.chapterNumber);
+        const postWriteJob = getJob(job.id);
+        updateJob(job.id, {
+          currentChapter: next.chapterNumber,
+          progress: progressPercent(completedAfter, total),
+          // Pause/Stop may have arrived while the chapter was being written.
+          // Keep the phase those controls set instead of flipping it back to "writing".
+          ...(postWriteJob?.status === 'running' ? { phase: 'writing' } : {}),
+        });
+        appendJobEvent(
+          job.id,
+          projectId,
+          'chapter_done',
+          `Chapter ${next.chapterNumber} completed${chapter ? ` (${chapter.wordCount} words)` : ''}. ${completedAfter} of ${total} chapters done.`,
+        );
 
-      // Pause, resume, and stop requests arrive between chapters.
-      await yieldToEventLoop();
+        if (allChaptersCompleted(projectId)) {
+          this.markAutoWriteComplete(job);
+          break;
+        }
+
+        // Pause, resume, and stop requests arrive between chapters.
+        await yieldToEventLoop();
       }
     } finally {
       this.controllers.delete(job.id);
     }
+  }
+
+  private hasCompleteBlueprint(projectId: string, targetChapters: number): boolean {
+    if (!getStoryBible(projectId)) return false;
+    const chapters = listChapters(projectId);
+    return chapters.length === targetChapters && chapters.every((chapter) => Boolean(chapter.beatSheet));
+  }
+
+  /** Build the blueprint and approve it, retrying transient failures while the job stays running. */
+  private async planBlueprintWithRetries(jobId: string, projectId: string, signal: AbortSignal): Promise<void> {
+    const maxAttempts = 3;
+    let lastError: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const latest = getJob(jobId);
+      if (!latest || latest.status !== 'running') return;
+      try {
+        await generateBlueprint(projectId, { signal });
+        const afterGenerate = getJob(jobId);
+        if (!afterGenerate || afterGenerate.status !== 'running' || signal.aborted) return;
+        approveBlueprint(projectId);
+        return;
+      } catch (error) {
+        if ((error as Error)?.name === 'AbortError' || signal.aborted) throw error;
+        lastError = error;
+        const jobNow = getJob(jobId);
+        console.error(`[jobs] blueprint job ${jobId} attempt ${attempt}/${maxAttempts} failed:`, error);
+        appendJobEvent(
+          jobId,
+          projectId,
+          'retry',
+          `Blueprint attempt ${attempt}/${maxAttempts} failed: ${errorMessage(error).slice(0, 300)}`,
+        );
+        if (!jobNow || jobNow.status !== 'running') return;
+        if (attempt >= maxAttempts) break;
+        await waitForRetry(4000 * attempt, signal);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+
+  /**
+   * Write one chapter and retry transient failures (provider errors, malformed output,
+   * network drops) up to 3 attempts with a short pause. This keeps an auto-write run
+   * moving without user action; Pause and Stop take effect between attempts.
+   */
+  private async writeChapterWithRetries(
+    jobId: string,
+    projectId: string,
+    chapterNumber: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const maxAttempts = 3;
+    let lastError: unknown = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const latest = getJob(jobId);
+      if (!latest || latest.status !== 'running') return;
+      try {
+        await runChapterPipeline(projectId, chapterNumber, {
+          mode: 'write',
+          jobId,
+          versionLabel: 'Auto-written draft',
+          signal,
+        });
+        return;
+      } catch (error) {
+        if ((error as Error)?.name === 'AbortError' || signal.aborted) throw error;
+        lastError = error;
+        const jobNow = getJob(jobId);
+        console.error(
+          `[jobs] auto_write job ${jobId} chapter ${chapterNumber} attempt ${attempt}/${maxAttempts} failed:`,
+          error,
+        );
+        appendJobEvent(
+          jobId,
+          projectId,
+          'retry',
+          `Chapter ${chapterNumber} attempt ${attempt}/${maxAttempts} failed: ${errorMessage(error).slice(0, 300)}`,
+        );
+        if (!jobNow || jobNow.status !== 'running') return;
+        if (attempt >= maxAttempts) break;
+        await waitForRetry(4000 * attempt, signal);
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
   private async executeResync(job: Job): Promise<void> {
@@ -186,7 +508,8 @@ export class JobRunner {
     if (!firstStale) {
       // Nothing left to re-sync (for example after a resume finished the work).
       const status = allChaptersCompleted(projectId) ? 'completed' : project.status === 'paused' ? 'paused' : 'ready';
-      updateJob(job.id, { status: 'completed', progress: 100, finishedAt: nowIso(), error: null });
+      updateJob(job.id, { status: 'completed', progress: 100, finishedAt: nowIso(), error: null, autoResume: false, phase: 'completed' });
+      appendJobEvent(job.id, projectId, 'completed', 'Memory re-sync found nothing left to process.');
       setProjectStatus(projectId, status);
       return;
     }
@@ -200,7 +523,14 @@ export class JobRunner {
       currentChapter: rangeStart,
       totalChapters: totalInRange,
       progress: 0,
+      phase: 'resyncing',
     });
+    appendJobEvent(
+      job.id,
+      projectId,
+      'phase',
+      `Re-extracting story memory for Chapters ${rangeStart}–${rangeEnd}.`,
+    );
 
     const controller = new AbortController();
     this.controllers.set(job.id, controller);
@@ -223,6 +553,12 @@ export class JobRunner {
             totalChapters: total,
             progress: progressPercent(done, total),
           });
+          appendJobEvent(
+            job.id,
+            projectId,
+            'memory_resynced',
+            `Memory re-extracted for Chapter ${chapterNumber} (${done}/${total}).`,
+          );
           await yieldToEventLoop();
         },
       });
@@ -242,7 +578,8 @@ export class JobRunner {
       throw new Error(`Memory re-sync ended with ${remaining.length} chapter(s) still stale.`);
     }
 
-    updateJob(job.id, { status: 'completed', progress: 100, finishedAt: nowIso(), error: null });
+    updateJob(job.id, { status: 'completed', progress: 100, finishedAt: nowIso(), error: null, autoResume: false, phase: 'completed' });
+    appendJobEvent(job.id, projectId, 'completed', 'Memory re-sync completed.');
     const finalStatus: ProjectStatus = allChaptersCompleted(projectId)
       ? 'completed'
       : project.status === 'paused'
@@ -258,8 +595,16 @@ declare global {
 }
 
 export function getJobRunner(): JobRunner {
-  if (!globalThis.__storyloomRunner) globalThis.__storyloomRunner = new JobRunner();
+  if (!globalThis.__storyloomRunner) {
+    globalThis.__storyloomRunner = new JobRunner();
+    globalThis.__storyloomRunner.startSupervisor();
+  }
   return globalThis.__storyloomRunner;
+}
+
+/** Called from instrumentation.ts when a server instance starts. */
+export function startJobSupervisor(): void {
+  getJobRunner().startSupervisor();
 }
 
 export function scheduleProjectJobs(projectId: string): void {

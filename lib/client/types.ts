@@ -21,7 +21,7 @@ export interface ClientProvider {
   availabilityNote: string;
 }
 
-export type SettingsProviderId = 'custom' | 'openai' | 'anthropic' | 'ollama';
+export type SettingsProviderId = Exclude<ProviderId, 'demo'>;
 
 export interface SettingsModelDefaults {
   blueprintModel: string;
@@ -53,6 +53,32 @@ export interface SettingsProviderView {
 
 export interface SettingsPayload {
   providers: Record<SettingsProviderId, SettingsProviderView>;
+}
+
+export type SearchProviderId = 'wikipedia' | 'tavily' | 'brave' | 'novada';
+
+export interface SearchProviderView {
+  id: SearchProviderId;
+  label: string;
+  description: string;
+  keyRequired: boolean;
+  envKey: string | null;
+  hasStoredKey: boolean;
+  hasEnvKey: boolean;
+  keyHint: string | null;
+  keySource: 'settings' | 'env' | null;
+  configured: boolean;
+}
+
+export interface SearchSettingsPayload {
+  provider: SearchProviderId;
+  providers: Record<SearchProviderId, SearchProviderView>;
+}
+
+export interface SearchResult {
+  title: string;
+  url: string;
+  snippet: string;
 }
 
 export interface ClientConfig {

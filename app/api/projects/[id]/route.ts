@@ -4,6 +4,7 @@ import { deleteProject, getProject, updateProject } from '@/lib/db/projects';
 import { getProjectOverview } from '@/lib/db/overview';
 import { hasActiveJob } from '@/lib/db/jobs';
 import { getJobRunner } from '@/lib/jobs/runner';
+import type { ModelConfig } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -32,10 +33,11 @@ export async function PATCH(request: Request, { params }: Params): Promise<Respo
     if (busy && (parsed.modelConfig !== undefined || parsed.premise !== undefined)) {
       throw new ApiError(409, 'Pause or stop the active job before changing the premise or model settings.');
     }
-    const patch: { title?: string; premise?: string; modelConfig?: ReturnType<typeof validateModelConfig> } = {};
+    const patch: { title?: string; premise?: string; notes?: string; modelConfig?: ModelConfig } = {};
     if (parsed.title !== undefined) patch.title = parsed.title;
     if (parsed.premise !== undefined) patch.premise = parsed.premise;
-    if (parsed.modelConfig !== undefined) patch.modelConfig = validateModelConfig(parsed.modelConfig);
+    if (parsed.notes !== undefined) patch.notes = parsed.notes;
+    if (parsed.modelConfig !== undefined) patch.modelConfig = await validateModelConfig(parsed.modelConfig);
     updateProject(id, patch);
     return jsonOk(getProjectOverview(id));
   } catch (error) {

@@ -1,0 +1,54 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+
+# Next.js build output
+/.next/
+/out/
+next-env.d.ts
+
+# Production
+/build
+
+# Runtime data and cache
+/data/
+/cache/
+
+# Environment files
+.env
+.env*.local
+.env*.development
+.env*.production
+.env*.test
+!.env.example
+
+# TypeScript
+*.tsbuildinfo
+
+# Local upload archives
+/storyloom-app-source.zip
+
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# Testing
+/coverage
+
+# Misc
+.DS_Store
+*.pem
+.vercel
+*.swp
+.idea/
+.vscode/

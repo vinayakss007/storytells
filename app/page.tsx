@@ -11,8 +11,10 @@ import {
   FileDown,
   Layers,
   Library,
+  ListChecks,
   PenLine,
   Plus,
+  Settings,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -21,6 +23,7 @@ import {
 import { apiFetch, errorMessage } from '@/lib/client/api';
 import type { Project } from '@/lib/types';
 import { formatDate, formatNumber, relativeTime } from '@/lib/utils';
+import { AccountMenu } from '@/components/AccountMenu';
 import { Modal } from '@/components/Modal';
 import { Spinner } from '@/components/Spinner';
 import { StatusBadge } from '@/components/StatusBadge';
@@ -119,6 +122,16 @@ export default function DashboardPage() {
           <span className="nav-note">
             <Database size={13} aria-hidden /> Persistent story memory
           </span>
+          <Link href="/" className="nav-link active" aria-current="page">
+            <Library size={15} aria-hidden /> Library
+          </Link>
+          <Link href="/tasks" className="nav-link">
+            <ListChecks size={15} aria-hidden /> Tasks
+          </Link>
+          <Link href="/settings" className="nav-link">
+            <Settings size={15} aria-hidden /> Settings
+          </Link>
+          <AccountMenu />
           <Link href="/new" className="btn btn-primary btn-sm">
             <Plus size={15} aria-hidden /> New novel
           </Link>
@@ -361,6 +374,9 @@ export default function DashboardPage() {
                     </div>
                     <div className="project-card-foot">
                       <div className="project-meta">
+                        <span title="Project creator">
+                          <Users size={13} aria-hidden /> {project.ownerName || 'Guest'}
+                        </span>
                         <span>
                           <BookOpen size={13} aria-hidden /> {formatNumber(project.totalWords)} words
                         </span>

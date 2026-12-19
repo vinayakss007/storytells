@@ -1,6 +1,19 @@
 // Shared domain types for Storyloom.
 
-export type ProviderId = 'demo' | 'openai' | 'anthropic' | 'ollama' | 'custom';
+export type ProviderId =
+  | 'demo'
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'deepseek'
+  | 'mistral'
+  | 'groq'
+  | 'xai'
+  | 'openrouter'
+  | 'together'
+  | 'perplexity'
+  | 'ollama'
+  | 'custom';
 
 export interface ModelConfig {
   provider: ProviderId;
@@ -11,6 +24,8 @@ export interface ModelConfig {
   memoryModel: string;
   inlineModel?: string;
   writingTemperature?: number;
+  /** Model context window in tokens. Used to cap the output budget. */
+  contextWindow?: number;
   maxOutputTokens?: number;
 }
 
@@ -31,6 +46,8 @@ export interface Project {
   pov: PovMode;
   tense: Tense;
   premise: string;
+  /** Author notes that guide every chapter and blueprint regeneration. */
+  notes: string;
   targetChapters: number;
   wordsPerChapter: number;
   status: ProjectStatus;
@@ -38,6 +55,9 @@ export interface Project {
   totalInputTokens: number;
   totalOutputTokens: number;
   totalCostUsd: number;
+  /** Account that created the project, or null for legacy/guest projects. */
+  ownerId: string | null;
+  ownerName: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -166,6 +186,8 @@ export interface ContinuityReport {
   audit_passes?: number;
   unresolved_critical?: number;
   rewritten?: boolean;
+  /** Set when the continuity audit could not run or return a verdict. */
+  audit_error?: string;
 }
 
 export interface AuditedIssueRef {
@@ -182,6 +204,7 @@ export interface ChapterContext {
     pov: PovMode;
     tense: Tense;
     premise: string;
+    notes?: string;
     targetChapters: number;
     wordsPerChapter: number;
   };
@@ -232,6 +255,11 @@ export interface ChapterContext {
   previousChapter: {
     number: number | null;
     final_600_words: string;
+  };
+  bookGuide: {
+    position: string;
+    recentAdditions: Array<{ chapterNumber: number; title: string; additions: string[] }>;
+    previousSeed: string;
   };
   instructions?: string;
 }
@@ -284,6 +312,8 @@ export interface MemoryExtraction {
   new_lore: NewLore[];
   plot_threads_opened: OpenedThread[];
   plot_threads_resolved: string[];
+  guide_additions?: string[];
+  next_chapter_seed?: string;
 }
 
 export interface Chapter {
@@ -338,6 +368,7 @@ export interface ChapterDetail extends Chapter {
 
 export type JobType = 'auto_write' | 'resync';
 export type JobStatus = 'pending' | 'running' | 'paused' | 'stopped' | 'completed' | 'failed';
+export type JobSource = 'quick_start' | 'workspace' | 'resync' | 'system' | 'retry';
 
 export interface Job {
   id: string;
@@ -351,9 +382,55 @@ export interface Job {
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
+  /** True while the background supervisor may resume or retry this job without user action. */
+  autoResume: boolean;
+  /** Number of automatic job-level retries after a failure. */
+  autoRetries: number;
   inputTokens: number;
   outputTokens: number;
   costUsd: number;
+  /** Account that requested the task, or null for legacy/guest tasks. */
+  requestedById: string | null;
+  requestedByName: string;
+  source: JobSource;
+  phase: string | null;
+  heartbeatAt: string | null;
+  workerId: string | null;
+}
+
+export interface JobEvent {
+  id: string;
+  jobId: string;
+  projectId: string;
+  type: string;
+  message: string;
+  createdAt: string;
+}
+
+export interface TaskListItem extends Job {
+  projectTitle: string;
+  projectStatus: ProjectStatus;
+  projectOwnerName: string;
+}
+
+export interface TaskDetail extends TaskListItem {
+  events: JobEvent[];
+}
+
+export interface WorkerStatus {
+  online: boolean;
+  workerId: string | null;
+  pid: number | null;
+  startedAt: string | null;
+  lastHeartbeatAt: string | null;
+  activeProjects: number;
+}
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  displayName: string;
+  createdAt: string;
 }
 
 export interface UsageSummary {

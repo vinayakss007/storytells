@@ -130,6 +130,18 @@ export function buildChapterContext(
       ? takeTailWords(previous.content, 600)
       : '';
 
+  // The book guide is derived on every call: no extra table and no extra LLM call.
+  // Additions come only from the last 3 completed chapters; the seed comes from the previous chapter.
+  const recentGuideAdditions = completedBefore
+    .slice(-3)
+    .map((c) => ({
+      chapterNumber: c.chapterNumber,
+      title: c.title,
+      additions: (c.memoryDiff?.guide_additions || []).map((a) => a.trim()).filter(Boolean),
+    }))
+    .filter((c) => c.additions.length > 0);
+  const previousSeed = previous?.memoryDiff?.next_chapter_seed?.trim() || '';
+
   const context: ChapterContext = {
     project: {
       title: project.title,
@@ -139,6 +151,7 @@ export function buildChapterContext(
       pov: project.pov,
       tense: project.tense,
       premise: project.premise,
+      notes: project.notes || '',
       targetChapters: project.targetChapters,
       wordsPerChapter: project.wordsPerChapter,
     },
@@ -170,6 +183,11 @@ export function buildChapterContext(
     previousChapter: {
       number: previous ? previous.chapterNumber : null,
       final_600_words: previousTail,
+    },
+    bookGuide: {
+      position: `Chapter ${chapterNumber} of ${project.targetChapters}`,
+      recentAdditions: recentGuideAdditions,
+      previousSeed,
     },
   };
 

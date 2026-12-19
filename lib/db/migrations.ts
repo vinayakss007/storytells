@@ -181,4 +181,63 @@ CREATE TABLE app_settings (
 );
 `,
   },
+  {
+    version: 3,
+    name: 'project_author_notes',
+    sql: `ALTER TABLE projects ADD COLUMN author_notes TEXT NOT NULL DEFAULT '';`,
+  },
+  {
+    version: 4,
+    name: 'background_autopilot',
+    sql: `
+ALTER TABLE jobs ADD COLUMN auto_resume INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE jobs ADD COLUMN auto_retries INTEGER NOT NULL DEFAULT 0;
+-- Jobs paused or stopped before autopilot existed were stopped by the user; keep them stopped.
+UPDATE jobs SET auto_resume = 0 WHERE status IN ('paused', 'stopped', 'failed', 'completed');
+`,
+  },
+  {
+    version: 5,
+    name: 'accounts_task_history_and_worker',
+    sql: `
+CREATE TABLE users (
+  id TEXT PRIMARY KEY,
+  username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  display_name TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_sessions_user ON sessions(user_id);
+
+ALTER TABLE projects ADD COLUMN owner_id TEXT REFERENCES users(id) ON DELETE SET NULL;
+
+ALTER TABLE jobs ADD COLUMN requested_by_id TEXT REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'workspace';
+ALTER TABLE jobs ADD COLUMN phase TEXT;
+ALTER TABLE jobs ADD COLUMN heartbeat_at TEXT;
+ALTER TABLE jobs ADD COLUMN worker_id TEXT;
+ALTER TABLE jobs ADD COLUMN last_progress_at TEXT;
+
+UPDATE jobs SET last_progress_at = updated_at WHERE last_progress_at IS NULL;
+
+CREATE TABLE job_events (
+  id TEXT PRIMARY KEY,
+  job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  type TEXT NOT NULL,
+  message TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_job_events_job ON job_events(job_id, created_at);
+CREATE INDEX idx_job_events_project ON job_events(project_id, created_at);
+`,
+  },
 ];

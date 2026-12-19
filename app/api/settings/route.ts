@@ -5,6 +5,7 @@ import {
   getStoredLlmProvider,
   isStoredProviderId,
   saveStoredLlmProvider,
+  STORED_PROVIDER_IDS,
   type StoredModelDefaults,
 } from '@/lib/db/settings';
 import { envValue, getSettingsPayload, PROVIDER_ENV } from '@/lib/llm/settings';
@@ -14,7 +15,7 @@ export const dynamic = 'force-dynamic';
 
 const modelName = (label: string) => z.string().trim().min(1, `${label} is required.`).max(200);
 const settingsUpdateSchema = z.object({
-  provider: z.enum(['custom', 'openai', 'anthropic', 'ollama']),
+  provider: z.enum(STORED_PROVIDER_IDS),
   apiKey: z.string().trim().max(500).optional(),
   baseUrl: z.string().trim().max(800).optional(),
   models: z
@@ -45,7 +46,7 @@ function normalizeBaseUrl(raw: string): string {
 
 export async function GET(): Promise<Response> {
   try {
-    return jsonOk({ settings: getSettingsPayload() });
+    return jsonOk({ settings: await getSettingsPayload() });
   } catch (error) {
     return handleRouteError(error);
   }
@@ -59,7 +60,7 @@ export async function PUT(request: Request): Promise<Response> {
       throw new ApiError(400, 'API key must not contain spaces or line breaks.');
     }
 
-    const current = getStoredLlmProvider(parsed.provider);
+    const current = await getStoredLlmProvider(parsed.provider);
     const nextBaseUrl = parsed.baseUrl !== undefined ? normalizeBaseUrl(parsed.baseUrl) : undefined;
 
     if (parsed.provider === 'custom') {
@@ -81,14 +82,14 @@ export async function PUT(request: Request): Promise<Response> {
       if (parsed.models.inlineModel !== undefined) models.inlineModel = parsed.models.inlineModel;
     }
 
-    saveStoredLlmProvider(parsed.provider, {
+    await saveStoredLlmProvider(parsed.provider, {
       // Blank means "keep the saved key"; only a non-empty value replaces it.
       apiKey: parsed.apiKey || undefined,
       baseUrl: nextBaseUrl,
       models: parsed.models ? models : undefined,
     });
 
-    return jsonOk({ ok: true, settings: getSettingsPayload() });
+    return jsonOk({ ok: true, settings: await getSettingsPayload() });
   } catch (error) {
     return handleRouteError(error);
   }
@@ -98,10 +99,10 @@ export async function DELETE(request: Request): Promise<Response> {
   try {
     const provider = new URL(request.url).searchParams.get('provider') || '';
     if (!isStoredProviderId(provider)) {
-      throw new ApiError(400, 'Choose a provider to clear (custom, openai, anthropic, or ollama).');
+      throw new ApiError(400, 'Choose a provider to clear.');
     }
-    clearStoredLlmKey(provider);
-    return jsonOk({ ok: true, settings: getSettingsPayload() });
+    await clearStoredLlmKey(provider);
+    return jsonOk({ ok: true, settings: await getSettingsPayload() });
   } catch (error) {
     return handleRouteError(error);
   }

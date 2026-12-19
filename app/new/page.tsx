@@ -28,8 +28,10 @@ import {
 import { apiFetch, errorMessage } from '@/lib/client/api';
 import type { ClientConfig } from '@/lib/client/types';
 import { defaultModelConfig } from '@/lib/llm/catalog';
-import type { ModelConfig, Project } from '@/lib/types';
+import { MAX_TARGET_CHAPTERS, MAX_WORDS_PER_CHAPTER } from '@/lib/llm/limits';
+import type { ModelConfig, Project, ProjectOverview } from '@/lib/types';
 import { cn, formatNumber } from '@/lib/utils';
+import { AccountMenu } from '@/components/AccountMenu';
 import { ModelSettings } from '@/components/ModelSettings';
 import { PageLoader, Spinner } from '@/components/Spinner';
 import { Toaster, useToasts } from '@/components/Toaster';
@@ -57,6 +59,14 @@ const GENERATION_STEPS = [
 
 const DEFAULT_TONES = ['Suspenseful', 'Dark & Gritty', 'Lyrical & Atmospheric', 'Witty & Fast-Paced', 'Epic & Sweeping', 'Cozy & Warm'];
 const DEFAULT_WORD_PRESETS = [2000, 3000, 3500];
+
+function deriveTitle(text: string): string {
+  const cleaned = text.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Untitled Novel';
+  const first = cleaned.split(/[.!?]/)[0]?.trim() || cleaned;
+  const base = first.length > 60 ? `${first.slice(0, 57).trim()}…` : first;
+  return base || 'Untitled Novel';
+}
 
 export default function NewProjectPage() {
   const router = useRouter();
@@ -87,6 +97,7 @@ export default function NewProjectPage() {
   const [elapsed, setElapsed] = useState(0);
   const [genStep, setGenStep] = useState(0);
   const [deletingDraft, setDeletingDraft] = useState(false);
+  const [quickStartMode, setQuickStartMode] = useState(false);
   const timerRef = useRef<number | null>(null);
 
   const loadConfig = useCallback(async () => {
@@ -178,17 +189,18 @@ export default function NewProjectPage() {
     }
   };
 
-  const validate = (): string | null => {
-    if (!title.trim()) return 'Give your novel a working title.';
-    if (title.trim().length > 160) return 'Keep the title under 160 characters.';
+  const validate = (options: { allowEmptyTitle?: boolean } = {}): string | null => {
+    const effectiveTitle = title.trim() || (options.allowEmptyTitle ? deriveTitle(premise) : '');
+    if (!effectiveTitle) return 'Give your novel a working title.';
+    if (effectiveTitle.length > 160) return 'Keep the title under 160 characters.';
     if (!genre) return 'Choose a genre.';
     if (!premise.trim()) return 'Write or brainstorm a premise before generating the blueprint.';
     if (premise.trim().length < 10) return 'The premise needs at least 10 characters. Add a little more detail.';
-    if (!Number.isFinite(targetChapters) || targetChapters < 3 || targetChapters > 100) {
-      return 'Choose between 3 and 100 chapters.';
+    if (!Number.isFinite(targetChapters) || targetChapters < 3 || targetChapters > MAX_TARGET_CHAPTERS) {
+      return `Choose between 3 and ${MAX_TARGET_CHAPTERS} chapters.`;
     }
-    if (!Number.isFinite(wordsPerChapter) || wordsPerChapter < 300 || wordsPerChapter > 10000) {
-      return 'Words per chapter must be between 300 and 10,000.';
+    if (!Number.isFinite(wordsPerChapter) || wordsPerChapter < 300 || wordsPerChapter > MAX_WORDS_PER_CHAPTER) {
+      return `Words per chapter must be between 300 and ${formatNumber(MAX_WORDS_PER_CHAPTER)}.`;
     }
     if (!modelConfig) return 'AI settings are still loading. Try again in a moment.';
     if (modelConfig.provider === 'custom' && !modelConfig.baseUrl?.trim()) {
@@ -205,15 +217,18 @@ export default function NewProjectPage() {
     return 'Every pipeline stage needs a model name. Check AI settings.';
   };
 
-  const handleGenerate = async () => {
-    const problem = validate();
+  const runGeneration = async (options: { autoStart: boolean; autoTitle: boolean }) => {
+    const problem = validate({ allowEmptyTitle: options.autoTitle });
     if (problem) {
       setFormError(problem);
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
+    const workingTitle = title.trim() || deriveTitle(premise);
+    if (!title.trim() && options.autoTitle) setTitle(workingTitle);
     setFormError(null);
     setGenError(null);
+    setQuickStartMode(options.autoStart);
     setPhase('generating');
 
     try {
@@ -222,7 +237,7 @@ export default function NewProjectPage() {
         const created = await apiFetch<{ project: Project }>('/api/projects', {
           method: 'POST',
           body: JSON.stringify({
-            title: title.trim(),
+            title: workingTitle,
             genre,
             subGenre,
             tone,
@@ -237,6 +252,15 @@ export default function NewProjectPage() {
         projectId = created.project.id;
         setCreatedProjectId(projectId);
       }
+      if (options.autoStart) {
+        // Background autopilot: the job plans the blueprint, approves it, and writes every chapter.
+        await apiFetch(`/api/projects/${projectId}/auto-write`, {
+          method: 'POST',
+          body: JSON.stringify({ source: 'quick_start' }),
+        });
+        router.push(`/projects/${projectId}`);
+        return;
+      }
       await apiFetch(`/api/projects/${projectId}/blueprint`, { method: 'POST', body: '{}' });
       router.push(`/projects/${projectId}/blueprint`);
     } catch (error) {
@@ -244,15 +268,30 @@ export default function NewProjectPage() {
     }
   };
 
+  const handleGenerate = () => void runGeneration({ autoStart: false, autoTitle: false });
+  const handleQuickStart = () => void runGeneration({ autoStart: true, autoTitle: true });
+  const handleQuickBlueprint = () => void runGeneration({ autoStart: false, autoTitle: true });
+
   const retryBlueprint = async () => {
     if (!createdProjectId) {
-      void handleGenerate();
+      void runGeneration({ autoStart: quickStartMode, autoTitle: true });
       return;
     }
     setGenError(null);
     setPhase('generating');
     try {
-      await apiFetch(`/api/projects/${createdProjectId}/blueprint`, { method: 'POST', body: '{}' });
+      if (quickStartMode) {
+        await apiFetch(`/api/projects/${createdProjectId}/auto-write`, {
+          method: 'POST',
+          body: JSON.stringify({ source: 'quick_start' }),
+        });
+        router.push(`/projects/${createdProjectId}`);
+        return;
+      }
+      const overview = await apiFetch<ProjectOverview>(`/api/projects/${createdProjectId}`);
+      if (!overview.storyBible || overview.chapters.length === 0) {
+        await apiFetch(`/api/projects/${createdProjectId}/blueprint`, { method: 'POST', body: '{}' });
+      }
       router.push(`/projects/${createdProjectId}/blueprint`);
     } catch (error) {
       setGenError(errorMessage(error));
@@ -292,9 +331,12 @@ export default function NewProjectPage() {
             </span>
             <span className="brand-word">Storyloom</span>
           </Link>
-          <Link href="/" className="btn btn-ghost btn-sm">
-            <ArrowLeft size={15} aria-hidden /> Back to library
-          </Link>
+          <div className="nav-inline-actions">
+            <AccountMenu />
+            <Link href="/" className="btn btn-ghost btn-sm">
+              <ArrowLeft size={15} aria-hidden /> Back to library
+            </Link>
+          </div>
         </header>
         <div className="wizard-error-page">
           <div className="alert alert-error">
@@ -317,9 +359,12 @@ export default function NewProjectPage() {
           </span>
           <span className="brand-word">Storyloom</span>
         </Link>
-        <Link href="/" className="btn btn-ghost btn-sm">
-          <ArrowLeft size={15} aria-hidden /> Back to library
-        </Link>
+        <div className="nav-inline-actions">
+          <AccountMenu />
+          <Link href="/" className="btn btn-ghost btn-sm">
+            <ArrowLeft size={15} aria-hidden /> Back to library
+          </Link>
+        </div>
       </header>
 
       <main className="wizard-shell">
@@ -366,17 +411,19 @@ export default function NewProjectPage() {
                   <div className="generation-error-icon">
                     <Sparkles size={24} aria-hidden />
                   </div>
-                  <div className="eyebrow">Blueprint interrupted</div>
-                  <h2 className="serif">The blueprint could not be generated.</h2>
+                  <div className="eyebrow">{quickStartMode ? 'Quick start interrupted' : 'Blueprint interrupted'}</div>
+                  <h2 className="serif">
+                    {quickStartMode ? 'The book could not be started.' : 'The blueprint could not be generated.'}
+                  </h2>
                   <p className="generation-error-message">{genError}</p>
                   <p className="muted">
                     {createdProjectId
-                      ? 'Your project setup is saved. Retry the blueprint, or go back to edit the setup. Going back removes this unfinished draft.'
+                      ? 'Your project setup is saved. Retry, or go back to edit the setup. Going back removes this unfinished draft.'
                       : 'Nothing has been saved yet. Check your AI settings and try again.'}
                   </p>
                   <div className="generation-error-actions">
                     <button type="button" className="btn btn-primary" onClick={() => void retryBlueprint()}>
-                      <Sparkles size={16} aria-hidden /> Retry blueprint
+                      <Sparkles size={16} aria-hidden /> {quickStartMode ? 'Retry quick start' : 'Retry blueprint'}
                     </button>
                     <button type="button" className="btn btn-secondary" onClick={() => void backToEdit()} disabled={deletingDraft}>
                       {deletingDraft ? <Spinner size={15} /> : <ArrowLeft size={15} aria-hidden />} Back to edit
@@ -392,10 +439,18 @@ export default function NewProjectPage() {
                       <Sparkles size={26} />
                     </span>
                   </div>
-                  <div className="eyebrow">Stage 1 · Master blueprint</div>
-                  <h2 className="serif">Architecting “{title || 'your novel'}”</h2>
+                  <div className="eyebrow">
+                    {quickStartMode ? 'Stage 1 → continuous writing' : 'Stage 1 · Master blueprint'}
+                  </div>
+                  <h2 className="serif">
+                    {quickStartMode
+                      ? `Starting “${title.trim() || deriveTitle(premise)}”`
+                      : `Architecting “${title || 'your novel'}”`}
+                  </h2>
                   <p className="generating-sub">
-                    Building {targetChapters} chapter beats across a full {genre.toLowerCase()} arc. Keep this tab open.
+                    {quickStartMode
+                      ? `Starting the background task: ${targetChapters} chapter beats, then all ${targetChapters} chapters written, audited, and expanded as needed.`
+                      : `Building ${targetChapters} chapter beats across a full ${genre.toLowerCase()} arc. Keep this tab open.`}
                   </p>
                   <div className="gen-steps">
                     {GENERATION_STEPS.map((step, index) => (
@@ -419,8 +474,9 @@ export default function NewProjectPage() {
                     </span>
                   </div>
                   <p className="generating-note">
-                    Live models can take 30–120 seconds for a 25+ chapter blueprint. Strict schema validation runs
-                    automatically; malformed JSON is retried.
+                    {quickStartMode
+                      ? 'The background worker plans, approves, and writes the book on its own. It keeps running when you close this tab; pause or stop it from the workspace.'
+                      : 'Live models can take 30–120 seconds for a 25+ chapter blueprint. Strict schema validation runs automatically; malformed JSON is retried.'}
                   </p>
                 </div>
               )}
@@ -432,15 +488,31 @@ export default function NewProjectPage() {
                   <Database size={16} aria-hidden /> What happens next
                 </div>
                 <ul className="aside-checklist">
-                  <li>
-                    <CheckCircle2 size={15} aria-hidden /> The blueprint is saved to your private project
-                  </li>
-                  <li>
-                    <CheckCircle2 size={15} aria-hidden /> You review and edit every part before writing
-                  </li>
-                  <li>
-                    <CheckCircle2 size={15} aria-hidden /> Nothing is written until you approve it
-                  </li>
+                  {quickStartMode ? (
+                    <>
+                      <li>
+                        <CheckCircle2 size={15} aria-hidden /> The blueprint is created and saved to your private project
+                      </li>
+                      <li>
+                        <CheckCircle2 size={15} aria-hidden /> Auto-write starts immediately after the blueprint
+                      </li>
+                      <li>
+                        <CheckCircle2 size={15} aria-hidden /> Review the plan and add author notes while it writes
+                      </li>
+                    </>
+                  ) : (
+                    <>
+                      <li>
+                        <CheckCircle2 size={15} aria-hidden /> The blueprint is saved to your private project
+                      </li>
+                      <li>
+                        <CheckCircle2 size={15} aria-hidden /> You review and edit every part before writing
+                      </li>
+                      <li>
+                        <CheckCircle2 size={15} aria-hidden /> Nothing is written until you approve it
+                      </li>
+                    </>
+                  )}
                 </ul>
               </div>
             </aside>
@@ -453,6 +525,57 @@ export default function NewProjectPage() {
                   <span>{formError}</span>
                 </div>
               ) : null}
+
+              {/* One-prompt quick start */}
+              <section className="wizard-card quick-start-card">
+                <div className="wizard-section-head">
+                  <span className="wizard-step-index">
+                    <Sparkles size={14} aria-hidden />
+                  </span>
+                  <div>
+                    <h2 className="serif">One-prompt quick start</h2>
+                    <p>
+                      Describe your book in one prompt. Storyloom starts a background task that plans the chapters,
+                      characters, and basic story, then writes the whole book continuously. You can close this tab.
+                    </p>
+                  </div>
+                </div>
+                <div className="field">
+                  <label className="label" htmlFor="quick-premise">
+                    Your book in one prompt
+                  </label>
+                  <textarea
+                    id="quick-premise"
+                    className="textarea premise-textarea"
+                    value={premise}
+                    onChange={(event) => {
+                      setPremise(event.target.value);
+                      if (premiseError) setPremiseError(null);
+                    }}
+                    rows={4}
+                    maxLength={5000}
+                    placeholder="A lighthouse keeper finds a map that shows a city beneath the sea, and every night one more street rises closer to the surface."
+                  />
+                  <div className="premise-foot">
+                    <span className="hint">
+                      Uses {genre}, {targetChapters} chapters, {formatNumber(wordsPerChapter)} words each, and your AI engine
+                      below. Change them below first if you like. {premise.trim().length} / 5000
+                    </span>
+                  </div>
+                </div>
+                <div className="quick-start-actions">
+                  <button type="button" className="btn btn-primary btn-lg" onClick={handleQuickStart}>
+                    <Sparkles size={17} aria-hidden /> Write the Whole Book
+                  </button>
+                  <button type="button" className="btn btn-secondary" onClick={handleQuickBlueprint}>
+                    Build blueprint only
+                  </button>
+                </div>
+                <p className="hint quick-start-hint">
+                  Planning, writing, audits, and automatic retries run in the background. The task keeps working when this
+                  tab is closed. Open the workspace to pause or stop it, review the plan, or add notes.
+                </p>
+              </section>
 
               {/* 01 — Story identity */}
               <section className="wizard-card">
@@ -611,10 +734,12 @@ export default function NewProjectPage() {
                         className="input input-number"
                         type="number"
                         min={3}
-                        max={100}
+                        max={MAX_TARGET_CHAPTERS}
                         value={targetChapters}
                         onChange={(event) => setTargetChapters(Number(event.target.value) || 0)}
-                        onBlur={() => setTargetChapters((value) => Math.min(100, Math.max(3, Math.round(value) || 3)))}
+                        onBlur={() =>
+                          setTargetChapters((value) => Math.min(MAX_TARGET_CHAPTERS, Math.max(3, Math.round(value) || 3)))
+                        }
                       />
                       <span>chapters</span>
                     </div>
@@ -642,12 +767,14 @@ export default function NewProjectPage() {
                         className="input input-number"
                         type="number"
                         min={300}
-                        max={10000}
+                        max={MAX_WORDS_PER_CHAPTER}
                         step={100}
                         value={wordsPerChapter}
                         onChange={(event) => setWordsPerChapter(Number(event.target.value) || 0)}
                         onBlur={() =>
-                          setWordsPerChapter((value) => Math.min(10000, Math.max(300, Math.round(value) || 300)))
+                          setWordsPerChapter((value) =>
+                            Math.min(MAX_WORDS_PER_CHAPTER, Math.max(300, Math.round(value) || 300)),
+                          )
                         }
                         aria-label="Custom words per chapter"
                       />
@@ -655,7 +782,7 @@ export default function NewProjectPage() {
                     </div>
                   </div>
                   <p className="hint">
-                    Default range is 2,500–3,500 words. The writing prompt enforces ±10% of this target per chapter.
+                    Default range is 2,500–3,500 words. You can set up to 20,000 words per chapter. The writing prompt enforces ±10% of this target.
                   </p>
                 </div>
 

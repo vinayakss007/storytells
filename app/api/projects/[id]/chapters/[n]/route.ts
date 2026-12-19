@@ -11,6 +11,7 @@ import {
 } from '@/lib/db/chapters';
 import { touchProject } from '@/lib/db/projects';
 import { startResyncJob } from '@/lib/jobs/service';
+import { getCurrentActor } from '@/lib/auth';
 import { wordCount } from '@/lib/utils';
 import type { Job } from '@/lib/types';
 
@@ -70,7 +71,7 @@ export async function PATCH(request: Request, { params }: Params): Promise<Respo
       // Archive the manual edit as the newest version (this deactivates older active flags).
       createChapterVersion(updated.id, 'Manual edit');
       try {
-        job = startResyncJob(id);
+        job = startResyncJob(id, await getCurrentActor());
       } catch (error) {
         warning =
           error instanceof ApiError

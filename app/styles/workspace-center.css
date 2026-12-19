@@ -176,7 +176,80 @@
 .tone-input-row { display: flex; align-items: center; gap: 6px; }
 .tone-close { align-self: flex-start; font-size: 0.72rem; }
 
-/* Manuscript */
+/* Manuscript — CodeMirror 6 markdown editor */
+.manuscript-editor {
+  flex: 1 1 auto;
+  display: flex;
+  min-height: 340px;
+  border: 1px solid var(--line);
+  border-top: none;
+  background: #fffefb;
+  box-shadow: inset 0 1px 3px rgba(31, 42, 36, 0.03);
+}
+.manuscript-editor[data-locked='true'] { background: #faf7f1; }
+.manuscript-editor .cm-editor {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 340px;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font-serif);
+  font-size: 1.06rem;
+  line-height: 1.82;
+}
+.manuscript-editor .cm-editor.cm-focused { outline: none; }
+.manuscript-editor .cm-scroller { font-family: inherit; line-height: inherit; overflow: visible; }
+.manuscript-editor .cm-content {
+  padding: 26px 30px 40px;
+  min-height: 340px;
+  caret-color: var(--brass-2);
+}
+.manuscript-editor[data-locked='true'] .cm-content { color: var(--ink-soft); }
+.manuscript-editor .cm-line { padding: 0; }
+.manuscript-editor .cm-placeholder { color: #a6a699; font-style: italic; }
+.manuscript-editor .cm-cursor, .manuscript-editor .cm-dropCursor { border-left-color: var(--brass-2); }
+.manuscript-editor .cm-editor .cm-selectionBackground,
+.manuscript-editor .cm-editor.cm-focused .cm-selectionBackground {
+  background: rgba(176, 106, 47, 0.2);
+}
+.manuscript-editor .cm-editor .cm-matchingBracket,
+.manuscript-editor .cm-editor .cm-selectionMatch { background: rgba(176, 106, 47, 0.14); }
+.manuscript-editor .cm-panels {
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  background: var(--paper-2);
+  color: var(--ink-soft);
+  border-color: var(--line);
+}
+.manuscript-editor .cm-panels.cm-panels-top { border-bottom: 1px solid var(--line); }
+.manuscript-editor .cm-search { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; }
+.manuscript-editor .cm-search br { display: none; }
+.manuscript-editor .cm-search label { display: inline-flex; align-items: center; gap: 4px; font-size: 0.72rem; }
+.manuscript-editor .cm-textfield {
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 3px 7px;
+  background: #fffefb;
+  color: var(--ink);
+  font: inherit;
+  min-width: 120px;
+}
+.manuscript-editor .cm-textfield:focus { outline: none; border-color: var(--brass); }
+.manuscript-editor .cm-button {
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  padding: 3px 8px;
+  background: var(--paper);
+  background-image: none;
+  color: var(--ink-soft);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.manuscript-editor .cm-button:hover { border-color: var(--brass); color: var(--brass-2); }
+.manuscript-editor .cm-searchMatch { background: #f6e2b8; }
+.manuscript-editor .cm-searchMatch-selected { background: #e8c98b; }
+
 .manuscript-textarea {
   flex: 1 1 auto;
   width: 100%;

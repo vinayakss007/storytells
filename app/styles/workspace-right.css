@@ -98,6 +98,27 @@
 .issue-fix span { display: block; font-size: 0.6rem; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--success); margin-bottom: 2px; }
 .issue-fix p { margin: 0; font-size: 0.77rem; line-height: 1.5; color: var(--ink-soft); overflow-wrap: anywhere; }
 
+/* Review tools (free, offline) */
+.review-score-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; background: var(--paper); border: 1px solid var(--line); border-radius: 11px; padding: 12px 13px; }
+.review-score-main strong { display: block; font-family: var(--font-serif); font-size: 1.7rem; line-height: 1.05; color: var(--ink); }
+.review-score-main span { display: block; font-size: 0.66rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-top: 3px; }
+.review-score-side { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; font-size: 0.72rem; color: var(--muted); text-align: right; }
+.review-score-side .badge { font-size: 0.6rem; }
+.review-meta { margin: 0; font-size: 0.7rem; color: var(--muted); line-height: 1.45; }
+.review-clean { display: flex; align-items: flex-start; gap: 7px; margin: 0; font-size: 0.77rem; line-height: 1.5; color: #235a43; background: var(--success-bg); border: 1px solid var(--success-line); border-radius: 9px; padding: 8px 10px; }
+.review-clean svg { flex-shrink: 0; margin-top: 2px; }
+.review-issue { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--paper-2); display: flex; flex-direction: column; gap: 4px; }
+.review-issue-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.review-issue-label { font-size: 0.62rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--brass-2); }
+.review-jump { border: none; background: transparent; padding: 0; font: inherit; font-size: 0.7rem; font-weight: 600; color: var(--brass-2); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.review-jump:hover { color: var(--ink); }
+.review-excerpt { margin: 0; font-family: var(--font-serif); font-style: italic; font-size: 0.8rem; line-height: 1.5; color: var(--ink-soft); overflow-wrap: anywhere; }
+.review-message { margin: 0; font-size: 0.73rem; line-height: 1.48; color: var(--muted); overflow-wrap: anywhere; }
+.review-word-list { display: flex; flex-wrap: wrap; gap: 5px; }
+.review-word-chip { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--paper-2); color: var(--ink-soft); font: inherit; font-size: 0.72rem; cursor: pointer; transition: border-color 0.12s, color 0.12s; }
+.review-word-chip:hover { border-color: var(--brass); color: var(--brass-2); }
+.review-word-chip strong { font-size: 0.66rem; font-weight: 700; color: var(--brass-2); background: var(--brass-light); border-radius: 999px; padding: 1px 5px; line-height: 1.4; }
+
 /* Version history */
 .version-list { display: flex; flex-direction: column; gap: 8px; }
 .version-item { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 10px 11px; display: flex; flex-direction: column; gap: 6px; }

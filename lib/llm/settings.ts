@@ -1,42 +1,54 @@
 import type { ModelConfig, ProviderId } from '@/lib/types';
-import type { SettingsModelDefaults, SettingsPayload, SettingsProviderId } from '@/lib/client/types';
+import type {
+  SettingsModelDefaults,
+  SettingsPayload,
+  SettingsProviderId,
+  SettingsProviderView,
+} from '@/lib/client/types';
 import { defaultModelConfig, PROVIDERS } from './catalog';
 import { getStoredLlmProvider, STORED_PROVIDER_IDS, type StoredProviderId } from '@/lib/db/settings';
 
 /** Environment variable names that act as a fallback when Settings has no stored value. */
-export const PROVIDER_ENV: Record<StoredProviderId, { key: string; baseUrl: string }> = {
-  custom: { key: 'CUSTOM_LLM_API_KEY', baseUrl: 'CUSTOM_LLM_BASE_URL' },
-  openai: { key: 'OPENAI_API_KEY', baseUrl: 'OPENAI_BASE_URL' },
-  anthropic: { key: 'ANTHROPIC_API_KEY', baseUrl: 'ANTHROPIC_BASE_URL' },
-  ollama: { key: 'OLLAMA_API_KEY', baseUrl: 'OLLAMA_BASE_URL' },
-};
+export const PROVIDER_ENV = Object.fromEntries(
+  STORED_PROVIDER_IDS.map((id) => [id, { key: PROVIDERS[id].envKey ?? '', baseUrl: PROVIDERS[id].envBaseUrl ?? '' }]),
+) as Record<StoredProviderId, { key: string; baseUrl: string }>;
 
 export function envValue(name: string): string {
-  return (process.env[name] || '').trim();
+  return name ? (process.env[name] || '').trim() : '';
 }
 
-/** Effective key for a provider: a key saved in Settings wins over the server environment. */
-export function providerApiKey(provider: StoredProviderId): string {
-  const stored = getStoredLlmProvider(provider).apiKey;
+/**
+ * Effective key precedence for every provider:
+ * 1. key saved in Settings (llm.<provider>.apiKey)
+ * 2. server environment variable (for example OPENAI_API_KEY)
+ * 3. empty string
+ */
+export async function providerApiKey(provider: StoredProviderId): Promise<string> {
+  const stored = (await getStoredLlmProvider(provider)).apiKey;
   return stored || envValue(PROVIDER_ENV[provider].key);
 }
 
-/** Effective base URL for a provider: stored override, then environment, then empty. */
-export function providerBaseUrlOverride(provider: StoredProviderId): string {
-  const stored = getStoredLlmProvider(provider).baseUrl;
+/**
+ * Effective base URL override precedence:
+ * 1. base URL saved in Settings (llm.<provider>.baseUrl)
+ * 2. server environment variable (for example OPENAI_BASE_URL)
+ * 3. empty string
+ */
+export async function providerBaseUrlOverride(provider: StoredProviderId): Promise<string> {
+  const stored = (await getStoredLlmProvider(provider)).baseUrl;
   return stored || envValue(PROVIDER_ENV[provider].baseUrl);
 }
 
-function modelsFor(provider: StoredProviderId, fallback: SettingsModelDefaults): SettingsModelDefaults {
-  return { ...fallback, ...getStoredLlmProvider(provider).models };
-}
-
-/** Default model config for a new project, including base URL and model names saved in Settings. */
-export function defaultProviderConfig(provider: ProviderId): ModelConfig {
+/**
+ * Default model config for a new project. Base URL precedence:
+ * saved Settings base URL -> server environment base URL -> catalog default.
+ */
+export async function defaultProviderConfig(provider: ProviderId): Promise<ModelConfig> {
   const config = defaultModelConfig(provider);
   if (provider === 'demo') return config;
-  const stored = getStoredLlmProvider(provider);
-  if (stored.baseUrl) config.baseUrl = stored.baseUrl;
+  const stored = await getStoredLlmProvider(provider);
+  const baseUrl = stored.baseUrl || envValue(PROVIDER_ENV[provider].baseUrl);
+  if (baseUrl) config.baseUrl = baseUrl;
   for (const key of Object.keys(stored.models) as Array<keyof SettingsModelDefaults>) {
     const value = stored.models[key];
     if (value) config[key] = value;
@@ -44,11 +56,11 @@ export function defaultProviderConfig(provider: ProviderId): ModelConfig {
   return config;
 }
 
-export function getSettingsPayload(): SettingsPayload {
-  const providers = {} as Record<SettingsProviderId, SettingsPayload['providers'][SettingsProviderId]>;
+export async function getSettingsPayload(): Promise<SettingsPayload> {
+  const providers = {} as Record<SettingsProviderId, SettingsProviderView>;
   for (const id of STORED_PROVIDER_IDS) {
     const info = PROVIDERS[id];
-    const stored = getStoredLlmProvider(id);
+    const stored = await getStoredLlmProvider(id);
     const envKey = envValue(PROVIDER_ENV[id].key);
     const envBaseUrl = envValue(PROVIDER_ENV[id].baseUrl);
     const hasStoredKey = Boolean(stored.apiKey);
@@ -57,14 +69,13 @@ export function getSettingsPayload(): SettingsPayload {
     const baseUrl = stored.baseUrl || envBaseUrl || info.defaultBaseUrl;
     const baseUrlSource = stored.baseUrl ? 'settings' : envBaseUrl ? 'env' : 'default';
     const defaultModels: SettingsModelDefaults = { ...info.defaultModels };
-    const configured =
-      id === 'custom' ? Boolean(baseUrl) : id === 'openai' || id === 'anthropic' ? Boolean(key) : true;
+    const configured = info.requiresBaseUrl ? Boolean(baseUrl) : info.keyRequired ? Boolean(key) : true;
     const missing: string[] = [];
-    if (id === 'custom' && !baseUrl) missing.push('base URL');
-    if ((id === 'openai' || id === 'anthropic') && !key) missing.push('API key');
+    if (info.requiresBaseUrl && !baseUrl) missing.push('base URL');
+    if (info.keyRequired && !key) missing.push('API key');
 
     providers[id] = {
-      id,
+      id: id as SettingsProviderId,
       label: info.label,
       description: info.description,
       configured,
@@ -75,9 +86,9 @@ export function getSettingsPayload(): SettingsPayload {
       keySource: hasStoredKey ? 'settings' : hasEnvKey ? 'env' : null,
       baseUrl,
       baseUrlSource,
-      baseUrlRequired: id === 'custom',
-      keyRequired: id === 'openai' || id === 'anthropic',
-      models: modelsFor(id, defaultModels),
+      baseUrlRequired: info.requiresBaseUrl,
+      keyRequired: info.keyRequired,
+      models: { ...defaultModels, ...stored.models },
       defaultModels,
       keyEnv: PROVIDER_ENV[id].key,
       baseUrlEnv: PROVIDER_ENV[id].baseUrl,

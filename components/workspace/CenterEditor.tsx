@@ -31,6 +31,7 @@ import type { ChapterDetail, InlineAction, Job, Project } from '@/lib/types';
 import { cn, formatNumber, relativeTime, wordCount } from '@/lib/utils';
 import { Spinner } from '@/components/Spinner';
 import { StatusBadge } from '@/components/StatusBadge';
+import { ManuscriptEditor, type ManuscriptEditorHandle } from './ManuscriptEditor';
 import type { StreamState } from './types';
 
 const INLINE_ACTIONS: Array<{ id: InlineAction; label: string; icon: typeof Sparkles; title: string }> = [
@@ -72,6 +73,7 @@ export function CenterEditor({
   onWriteNext,
   nextChapterNumber,
   activeJob,
+  jumpRequest,
   pushToast,
 }: {
   project: Project;
@@ -102,6 +104,7 @@ export function CenterEditor({
   onWriteNext: () => void;
   nextChapterNumber: number | null;
   activeJob: Job | null;
+  jumpRequest: { from: number; to: number; nonce: number } | null;
   pushToast: (message: string, tone?: ToastTone) => void;
 }) {
   const [mode, setMode] = useState<'write' | 'preview'>('write');
@@ -109,7 +112,8 @@ export function CenterEditor({
   const [inlineBusy, setInlineBusy] = useState<InlineAction | null>(null);
   const [toneOpen, setToneOpen] = useState(false);
   const [toneText, setToneText] = useState('more suspenseful');
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<ManuscriptEditorHandle | null>(null);
+  const appliedJumpRef = useRef(0);
 
   useEffect(() => {
     setSelection(null);
@@ -137,44 +141,29 @@ export function CenterEditor({
   const selectedText = safeSelection ? draftContent.slice(safeSelection.start, safeSelection.end) : '';
   const selectedWords = selectedText ? wordCount(selectedText) : 0;
 
-  const updateSelectionFromTextarea = (element: HTMLTextAreaElement) => {
-    setSelection({ start: element.selectionStart, end: element.selectionEnd });
-  };
-
   const surround = (before: string, after: string, placeholder: string) => {
     if (editorDisabled) return;
-    const element = textareaRef.current;
-    if (!element) return;
-    const start = element.selectionStart ?? draftContent.length;
-    const end = element.selectionEnd ?? start;
-    const chosen = draftContent.slice(start, end) || placeholder;
-    const next = draftContent.slice(0, start) + before + chosen + after + draftContent.slice(end);
-    onContentChange(next);
-    setSelection(null);
-    requestAnimationFrame(() => {
-      element.focus();
-      const from = start + before.length;
-      element.setSelectionRange(from, from + chosen.length);
-    });
+    editorRef.current?.formatSelection(before, after, placeholder);
   };
 
   const insertSceneBreak = () => {
     if (editorDisabled) return;
-    const element = textareaRef.current;
-    if (!element) return;
-    const start = element.selectionStart ?? draftContent.length;
-    const end = element.selectionEnd ?? start;
-    const insert = '\n\n* * *\n\n';
-    const next = draftContent.slice(0, start) + insert + draftContent.slice(end);
-    onContentChange(next);
-    setSelection(null);
-    requestAnimationFrame(() => {
-      element.focus();
-      const pos = start + insert.length;
-      element.setSelectionRange(pos, pos);
-    });
+    editorRef.current?.insertSceneBreak();
   };
 
+  // Jump from the Review tab to a flagged passage in the editor.
+  useEffect(() => {
+    if (!jumpRequest || jumpRequest.nonce === appliedJumpRef.current) return;
+    if (mode !== 'write') {
+      setMode('write');
+      return;
+    }
+    appliedJumpRef.current = jumpRequest.nonce;
+    const frame = requestAnimationFrame(() => {
+      editorRef.current?.revealRange(jumpRequest.from, jumpRequest.to);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [jumpRequest, mode, chapterNumber]);
   const runInline = async (action: InlineAction) => {
     if (editorDisabled) return;
     if (!safeSelection || !selectedText.trim()) {
@@ -205,18 +194,13 @@ export function CenterEditor({
         },
       );
       const replacement = data.replacement || '';
-      const next = baseContent.slice(0, start) + replacement + baseContent.slice(end);
-      onContentChange(next);
-      setSelection(null);
       setToneOpen(false);
       pushToast('Passage updated in the editor. Review it, then save the chapter.', 'success');
-      requestAnimationFrame(() => {
-        const element = textareaRef.current;
-        if (!element) return;
-        element.focus();
-        const pos = start + replacement.length;
-        element.setSelectionRange(pos, pos);
-      });
+      if (editorRef.current) {
+        editorRef.current.replaceRange(start, end, replacement);
+      } else {
+        onContentChange(baseContent.slice(0, start) + replacement + baseContent.slice(end));
+      }
     } catch (error) {
       pushToast(errorMessage(error), 'error');
     } finally {
@@ -719,21 +703,16 @@ export function CenterEditor({
                 </div>
 
                 {mode === 'write' ? (
-                  <textarea
-                    ref={textareaRef}
-                    className="manuscript-textarea"
+                  <ManuscriptEditor
+                    key={chapter.id}
+                    ref={editorRef}
                     value={draftContent}
-                    onChange={(event) => {
-                      onContentChange(event.target.value);
-                      setSelection(null);
-                    }}
-                    onSelect={(event) => updateSelectionFromTextarea(event.currentTarget)}
-                    onKeyUp={(event) => updateSelectionFromTextarea(event.currentTarget)}
-                    onMouseUp={(event) => updateSelectionFromTextarea(event.currentTarget)}
+                    onChange={onContentChange}
+                    onSelectionChange={setSelection}
                     disabled={editorDisabled}
-                    spellCheck
-                    placeholder="Start writing, or press Write Next Chapter to let Storyloom draft it…"
-                    aria-label={`Chapter ${chapter.chapterNumber} manuscript`}
+                    readOnly={readOnly}
+                    ariaLabel={`Chapter ${chapter.chapterNumber} manuscript`}
+                    placeholderText="Start writing, or press Write Next Chapter to let Storyloom draft it…"
                   />
                 ) : (
                   <div className="manuscript-preview markdown-preview">

@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from 'next';
+import { getJobRunner } from '@/lib/jobs/runner';
 import './styles/base.css';
 import './styles/dashboard.css';
 import './styles/wizard.css';
@@ -8,6 +9,8 @@ import './styles/workspace-left.css';
 import './styles/workspace-center.css';
 import './styles/workspace-right.css';
 import './styles/responsive.css';
+import './styles/settings.css';
+import './styles/tasks.css';
 
 export const metadata: Metadata = {
   title: 'Storyloom — AI Novel Studio',
@@ -22,6 +25,9 @@ export const viewport: Viewport = {
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  // Safety net: make sure the background job supervisor is alive even if the
+  // instrumentation hook was skipped (for example during a hot reload).
+  getJobRunner();
   return (
     <html lang="en">
       <body>{children}</body>

@@ -1,5 +1,15 @@
 import { getDb, nowIso, transaction } from './index';
-import type { Job, JobStatus, JobType, UsageSummary } from '@/lib/types';
+import type {
+  Job,
+  JobEvent,
+  JobSource,
+  JobStatus,
+  JobType,
+  TaskDetail,
+  TaskListItem,
+  UsageSummary,
+  WorkerStatus,
+} from '@/lib/types';
 import { randomUUID } from 'node:crypto';
 
 interface JobRow {
@@ -14,17 +24,27 @@ interface JobRow {
   created_at: string;
   updated_at: string;
   finished_at: string | null;
+  auto_resume: number;
+  auto_retries: number;
   used_input_tokens: number;
   used_output_tokens: number;
   used_cost_usd: number;
+  requested_by_id: string | null;
+  requested_by_name: string | null;
+  source: string | null;
+  phase: string | null;
+  heartbeat_at: string | null;
+  worker_id: string | null;
 }
 
 const JOB_SELECT = `
   SELECT j.*,
     COALESCE((SELECT SUM(u.input_tokens) FROM usage_events u WHERE u.job_id = j.id), 0) AS used_input_tokens,
     COALESCE((SELECT SUM(u.output_tokens) FROM usage_events u WHERE u.job_id = j.id), 0) AS used_output_tokens,
-    COALESCE((SELECT SUM(u.cost_usd) FROM usage_events u WHERE u.job_id = j.id), 0) AS used_cost_usd
+    COALESCE((SELECT SUM(u.cost_usd) FROM usage_events u WHERE u.job_id = j.id), 0) AS used_cost_usd,
+    COALESCE(actor.display_name, '') AS requested_by_name
   FROM jobs j
+  LEFT JOIN users actor ON actor.id = j.requested_by_id
 `;
 
 function rowToJob(row: JobRow): Job {
@@ -40,9 +60,17 @@ function rowToJob(row: JobRow): Job {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     finishedAt: row.finished_at,
+    autoResume: Boolean(row.auto_resume),
+    autoRetries: Number(row.auto_retries || 0),
     inputTokens: Number(row.used_input_tokens || 0),
     outputTokens: Number(row.used_output_tokens || 0),
     costUsd: Number(row.used_cost_usd || 0),
+    requestedById: row.requested_by_id || null,
+    requestedByName: row.requested_by_name || 'Guest',
+    source: (row.source || 'workspace') as JobSource,
+    phase: row.phase || null,
+    heartbeatAt: row.heartbeat_at || null,
+    workerId: row.worker_id || null,
   };
 }
 
@@ -81,6 +109,14 @@ export function hasActiveJob(projectId: string): boolean {
   return Boolean(row);
 }
 
+export function listActiveJobs(): Job[] {
+  const db = getDb();
+  const rows = db
+    .prepare(`${JOB_SELECT} WHERE j.status IN ('pending', 'running', 'paused') ORDER BY j.created_at DESC`)
+    .all() as unknown as JobRow[];
+  return rows.map(rowToJob);
+}
+
 export interface CreateJobInput {
   projectId: string;
   type: JobType;
@@ -88,6 +124,11 @@ export interface CreateJobInput {
   currentChapter?: number | null;
   totalChapters?: number | null;
   progress?: number;
+  /** Defaults to true so the supervisor can resume or retry the job without user action. */
+  autoResume?: boolean;
+  requestedById?: string | null;
+  source?: JobSource;
+  phase?: string | null;
 }
 
 export function createJob(input: CreateJobInput): Job {
@@ -95,8 +136,9 @@ export function createJob(input: CreateJobInput): Job {
   const id = randomUUID();
   const now = nowIso();
   db.prepare(
-    `INSERT INTO jobs (id, project_id, type, status, current_chapter, total_chapters, progress, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO jobs (id, project_id, type, status, current_chapter, total_chapters, progress, auto_resume, auto_retries,
+       requested_by_id, source, phase, heartbeat_at, worker_id, last_progress_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NULL, NULL, ?, ?, ?)`,
   ).run(
     id,
     input.projectId,
@@ -105,10 +147,24 @@ export function createJob(input: CreateJobInput): Job {
     input.currentChapter ?? null,
     input.totalChapters ?? null,
     input.progress ?? 0,
+    input.autoResume === false ? 0 : 1,
+    input.requestedById ?? null,
+    input.source ?? 'workspace',
+    input.phase ?? null,
+    now,
     now,
     now,
   );
   return getJob(id)!;
+}
+
+/** Old failed or stopped jobs stay stopped when a new job starts for the same project. */
+export function retireAutoResumeJobs(projectId: string): void {
+  getDb()
+    .prepare(
+      `UPDATE jobs SET auto_resume = 0 WHERE project_id = ? AND status IN ('failed', 'stopped') AND auto_resume = 1`,
+    )
+    .run(projectId);
 }
 
 export function updateJob(
@@ -120,6 +176,11 @@ export function updateJob(
     progress: number;
     error: string | null;
     finishedAt: string | null;
+    autoResume: boolean;
+    autoRetries: number;
+    phase: string | null;
+    heartbeatAt: string | null;
+    workerId: string | null;
   }>,
 ): Job | null {
   const db = getDb();
@@ -130,20 +191,183 @@ export function updateJob(
     progress: 'progress',
     error: 'error',
     finishedAt: 'finished_at',
+    autoResume: 'auto_resume',
+    autoRetries: 'auto_retries',
+    phase: 'phase',
+    heartbeatAt: 'heartbeat_at',
+    workerId: 'worker_id',
   };
   const sets: string[] = [];
   const values: any[] = [];
   for (const [key, column] of Object.entries(map)) {
     if (key in patch && (patch as Record<string, unknown>)[key] !== undefined) {
       sets.push(`${column} = ?`);
-      values.push((patch as Record<string, unknown>)[key]);
+      const raw = (patch as Record<string, unknown>)[key];
+      values.push(key === 'autoResume' ? (raw ? 1 : 0) : raw);
     }
   }
   if (sets.length === 0) return getJob(id);
-  sets.push('updated_at = ?');
-  values.push(nowIso(), id);
+  sets.push('updated_at = ?', 'last_progress_at = ?');
+  values.push(nowIso(), nowIso(), id);
   db.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ?`).run(...values);
   return getJob(id);
+}
+
+/** Lightweight liveness marker written while a job is actively executing. */
+export function heartbeatJob(id: string, workerId: string): void {
+  try {
+    getDb()
+      .prepare('UPDATE jobs SET heartbeat_at = ?, worker_id = ? WHERE id = ? AND status = ?')
+      .run(nowIso(), workerId, id, 'running');
+  } catch {
+    // Heartbeat failures must never crash the runner.
+  }
+}
+
+export function appendJobEvent(jobId: string, projectId: string, type: string, message: string): void {
+  try {
+    getDb()
+      .prepare(
+        `INSERT INTO job_events (id, job_id, project_id, type, message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(randomUUID(), jobId, projectId, type, message.slice(0, 1000), nowIso());
+  } catch (error) {
+    console.error('[jobs] failed to append job event:', error);
+  }
+}
+
+export function listJobEvents(jobId: string): JobEvent[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT id, job_id, project_id, type, message, created_at
+       FROM job_events WHERE job_id = ? ORDER BY created_at ASC, rowid ASC LIMIT 500`,
+    )
+    .all(jobId) as unknown as Array<{
+    id: string;
+    job_id: string;
+    project_id: string;
+    type: string;
+    message: string;
+    created_at: string;
+  }>;
+  return rows.map((row) => ({
+    id: row.id,
+    jobId: row.job_id,
+    projectId: row.project_id,
+    type: row.type,
+    message: row.message,
+    createdAt: row.created_at,
+  }));
+}
+
+interface TaskRow extends JobRow {
+  project_title: string;
+  project_status: string;
+  project_owner_name: string | null;
+}
+
+const TASK_SELECT = `
+  SELECT j.*,
+    COALESCE((SELECT SUM(u.input_tokens) FROM usage_events u WHERE u.job_id = j.id), 0) AS used_input_tokens,
+    COALESCE((SELECT SUM(u.output_tokens) FROM usage_events u WHERE u.job_id = j.id), 0) AS used_output_tokens,
+    COALESCE((SELECT SUM(u.cost_usd) FROM usage_events u WHERE u.job_id = j.id), 0) AS used_cost_usd,
+    COALESCE(actor.display_name, '') AS requested_by_name,
+    p.title AS project_title,
+    p.status AS project_status,
+    COALESCE(project_owner.display_name, '') AS project_owner_name
+  FROM jobs j
+  JOIN projects p ON p.id = j.project_id
+  LEFT JOIN users actor ON actor.id = j.requested_by_id
+  LEFT JOIN users project_owner ON project_owner.id = p.owner_id
+`;
+
+function rowToTask(row: TaskRow): TaskListItem {
+  return {
+    ...rowToJob(row),
+    projectTitle: row.project_title,
+    projectStatus: row.project_status as TaskListItem['projectStatus'],
+    projectOwnerName: row.project_owner_name || 'Guest',
+  };
+}
+
+/** All background work, active first, then newest history. */
+export function listTasks(): TaskListItem[] {
+  const rows = getDb()
+    .prepare(
+      `${TASK_SELECT}
+       ORDER BY CASE WHEN j.status IN ('running', 'pending', 'paused') THEN 0 ELSE 1 END,
+         j.created_at DESC
+       LIMIT 200`,
+    )
+    .all() as unknown as TaskRow[];
+  return rows.map(rowToTask);
+}
+
+export function getTaskDetail(jobId: string): TaskDetail | null {
+  const row = getDb()
+    .prepare(`${TASK_SELECT} WHERE j.id = ?`)
+    .get(jobId) as unknown as TaskRow | undefined;
+  if (!row) return null;
+  return { ...rowToTask(row), events: listJobEvents(jobId) };
+}
+
+// ---------------------------------------------------------------------------
+// Worker heartbeat (persisted in app_settings so the Tasks page can show liveness)
+// ---------------------------------------------------------------------------
+
+const WORKER_HEARTBEAT_KEY = 'worker:heartbeat';
+const WORKER_ONLINE_WINDOW_MS = 45_000;
+
+export interface WorkerHeartbeatInput {
+  workerId: string;
+  pid: number;
+  startedAt: string;
+  activeProjects: number;
+}
+
+export function writeWorkerHeartbeat(input: WorkerHeartbeatInput): void {
+  try {
+    const value = JSON.stringify({ ...input, lastHeartbeatAt: nowIso() });
+    getDb()
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(WORKER_HEARTBEAT_KEY, value, nowIso());
+  } catch (error) {
+    console.error('[jobs] failed to write worker heartbeat:', error);
+  }
+}
+
+export function readWorkerHeartbeat(): WorkerStatus {
+  try {
+    const row = getDb()
+      .prepare('SELECT value FROM app_settings WHERE key = ?')
+      .get(WORKER_HEARTBEAT_KEY) as { value: string } | undefined;
+    if (!row) {
+      return { online: false, workerId: null, pid: null, startedAt: null, lastHeartbeatAt: null, activeProjects: 0 };
+    }
+    const parsed = JSON.parse(row.value) as {
+      workerId?: string;
+      pid?: number;
+      startedAt?: string;
+      lastHeartbeatAt?: string;
+      activeProjects?: number;
+    };
+    const last = parsed.lastHeartbeatAt || null;
+    const online = Boolean(last && Date.now() - new Date(last).getTime() <= WORKER_ONLINE_WINDOW_MS);
+    return {
+      online,
+      workerId: parsed.workerId || null,
+      pid: typeof parsed.pid === 'number' ? parsed.pid : null,
+      startedAt: parsed.startedAt || null,
+      lastHeartbeatAt: last,
+      activeProjects: Number(parsed.activeProjects || 0),
+    };
+  } catch {
+    return { online: false, workerId: null, pid: null, startedAt: null, lastHeartbeatAt: null, activeProjects: 0 };
+  }
 }
 
 export function getRunningJobCount(): number {

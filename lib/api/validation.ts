@@ -7,11 +7,35 @@ import {
   storyBibleSchema,
 } from '@/lib/llm/schemas';
 import { getProviderAvailability, resolveBaseUrl } from '@/lib/llm/providers';
-import { defaultProviderConfig } from '@/lib/llm/settings';
+import { defaultProviderConfig, envValue, PROVIDER_ENV } from '@/lib/llm/settings';
+import { getStoredLlmProvider, STORED_PROVIDER_IDS } from '@/lib/db/settings';
+import {
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  MAX_CONTEXT_WINDOW,
+  MAX_OUTPUT_TOKENS,
+  MAX_TARGET_CHAPTERS,
+  MAX_WORDS_PER_CHAPTER,
+  MIN_OUTPUT_TOKENS,
+} from '@/lib/llm/limits';
 import type { ModelConfig, ProviderId } from '@/lib/types';
 import { ApiError } from './helpers';
 
-export const providerSchema = z.enum(['demo', 'openai', 'anthropic', 'ollama', 'custom']);
+export const providerSchema = z.enum([
+  'demo',
+  'openai',
+  'anthropic',
+  'gemini',
+  'deepseek',
+  'mistral',
+  'groq',
+  'xai',
+  'openrouter',
+  'together',
+  'perplexity',
+  'ollama',
+  'custom',
+]);
 
 export const modelConfigSchema = z.object({
   provider: providerSchema,
@@ -22,32 +46,62 @@ export const modelConfigSchema = z.object({
   memoryModel: z.string().trim().min(1).max(200),
   inlineModel: z.string().trim().min(1).max(200).optional(),
   writingTemperature: z.coerce.number().min(0.75).max(0.85).optional(),
-  maxOutputTokens: z.coerce.number().int().min(1000).max(64000).optional(),
+  contextWindow: z.coerce.number().int().min(MIN_OUTPUT_TOKENS).max(MAX_CONTEXT_WINDOW).optional(),
+  maxOutputTokens: z.coerce.number().int().min(MIN_OUTPUT_TOKENS).max(MAX_OUTPUT_TOKENS).optional(),
 });
 
-export function resolveDefaultProvider(): ProviderId {
-  const raw = (process.env.DEFAULT_PROVIDER || 'demo').trim().toLowerCase();
-  const provider = raw in PROVIDERS ? (raw as ProviderId) : 'demo';
-  if (provider === 'demo' || provider === 'ollama') return provider;
-  // A provider counts as available when a key (or, for OpenAI-compatible, a base URL)
-  // is saved in Settings or present in the server environment.
-  const status = getProviderAvailability().find((item) => item.id === provider);
-  return status?.configured ? provider : 'demo';
+export async function resolveDefaultProvider(): Promise<ProviderId> {
+  const raw = (process.env.DEFAULT_PROVIDER || '').trim().toLowerCase();
+  if (raw) {
+    const provider = raw in PROVIDERS ? (raw as ProviderId) : 'demo';
+    if (provider === 'demo' || provider === 'ollama') return provider;
+    // A provider counts as available when a key (or, for OpenAI-compatible, a base URL)
+    // is saved in Settings or present in the server environment.
+    const status = (await getProviderAvailability()).find((item) => item.id === provider);
+    return status?.configured ? provider : 'demo';
+  }
+  // No explicit default: use a live provider saved in Settings, then a provider
+  // configured through server environment variables, so new projects and the
+  // one-prompt quick start run without choosing an engine. Otherwise use Demo.
+  for (const id of STORED_PROVIDER_IDS) {
+    const stored = await getStoredLlmProvider(id);
+    if (id === 'custom' || id === 'ollama') {
+      if (stored.baseUrl) return id;
+    } else if (stored.apiKey) {
+      return id;
+    }
+  }
+  const availability = await getProviderAvailability();
+  for (const id of STORED_PROVIDER_IDS) {
+    if (id === 'ollama') {
+      // Do not select a local Ollama endpoint unless one was explicitly configured.
+      if (envValue(PROVIDER_ENV.ollama.baseUrl)) return 'ollama';
+      continue;
+    }
+    if (availability.find((item) => item.id === id)?.configured) return id;
+  }
+  return 'demo';
 }
 
-export function defaultConfigForRequest(): ModelConfig {
-  return defaultProviderConfig(resolveDefaultProvider());
+export async function defaultConfigForRequest(): Promise<ModelConfig> {
+  return defaultProviderConfig(await resolveDefaultProvider());
 }
 
-export function validateModelConfig(config: ModelConfig): ModelConfig {
-  if (config.provider === 'custom' && !resolveBaseUrl(config)) {
+export async function validateModelConfig(config: ModelConfig): Promise<ModelConfig> {
+  if (config.provider === 'custom' && !(await resolveBaseUrl(config))) {
     throw new ApiError(400, 'A custom OpenAI-compatible provider needs a base URL (for example https://your-endpoint/v1).');
+  }
+  const contextWindow = config.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+  const maxOutputTokens = config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+  if (maxOutputTokens > contextWindow) {
+    throw new ApiError(400, 'Max output tokens cannot be larger than the context window.');
   }
   return {
     ...config,
     baseUrl: (config.baseUrl || '').trim(),
     writingTemperature: config.writingTemperature ?? 0.8,
-    maxOutputTokens: config.maxOutputTokens ?? 16000,
+    contextWindow,
+    maxOutputTokens,
   };
 }
 
@@ -59,14 +113,15 @@ export const createProjectSchema = z.object({
   pov: z.enum(['1st', '3rd limited', '3rd omniscient']),
   tense: z.enum(['past', 'present']),
   premise: z.string().trim().min(10, 'Premise must be at least 10 characters').max(5000),
-  targetChapters: z.coerce.number().int().min(1).max(120),
-  wordsPerChapter: z.coerce.number().int().min(300).max(10000),
+  targetChapters: z.coerce.number().int().min(1).max(MAX_TARGET_CHAPTERS),
+  wordsPerChapter: z.coerce.number().int().min(300).max(MAX_WORDS_PER_CHAPTER),
   modelConfig: modelConfigSchema.optional(),
 });
 
 export const updateProjectSchema = z.object({
   title: z.string().trim().min(1).max(160).optional(),
   premise: z.string().trim().min(10).max(5000).optional(),
+  notes: z.string().trim().max(20000).optional(),
   modelConfig: modelConfigSchema.optional(),
 });
 
@@ -192,7 +247,9 @@ export const jobActionSchema = z.object({
   action: z.enum(['pause', 'resume', 'stop']),
 });
 
-export const brainstormSeedConfig = (config: z.infer<typeof modelConfigSchema> | undefined): ModelConfig => {
+export const brainstormSeedConfig = async (
+  config: z.infer<typeof modelConfigSchema> | undefined,
+): Promise<ModelConfig> => {
   if (!config) return defaultConfigForRequest();
   return validateModelConfig(config as ModelConfig);
 };

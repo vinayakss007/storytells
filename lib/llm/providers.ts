@@ -1,7 +1,11 @@
+import http from 'node:http';
+import https from 'node:https';
 import type { ModelConfig, ProviderId } from '@/lib/types';
 import { estimateTokens } from './pricing';
-import { getStoredLlmProvider, type StoredProviderId } from '@/lib/db/settings';
-import { providerApiKey, providerBaseUrlOverride } from './settings';
+import { getStoredLlmProvider, STORED_PROVIDER_IDS, type StoredLlmProviderSettings, type StoredProviderId } from '@/lib/db/settings';
+import { PROVIDER_ENV, providerApiKey, providerBaseUrlOverride } from './settings';
+import { PROVIDERS } from './catalog';
+import { MAX_OUTPUT_TOKENS, outputBudget } from './limits';
 
 export interface ProviderMessage {
   role: 'system' | 'user' | 'assistant';
@@ -47,51 +51,92 @@ function env(name: string): string {
   return (process.env[name] || '').trim();
 }
 
-export function resolveBaseUrl(config: ModelConfig): string {
-  switch (config.provider) {
-    case 'openai':
-      return trimSlash(config.baseUrl || providerBaseUrlOverride('openai') || 'https://api.openai.com/v1');
-    case 'anthropic':
-      return trimSlash(config.baseUrl || providerBaseUrlOverride('anthropic') || 'https://api.anthropic.com');
-    case 'ollama':
-      return trimSlash(config.baseUrl || providerBaseUrlOverride('ollama') || 'http://localhost:11434');
-    case 'custom':
-      return trimSlash(config.baseUrl || providerBaseUrlOverride('custom') || '');
-    default:
-      return '';
-  }
+/**
+ * Base URL precedence for a request:
+ * project baseUrl -> base URL saved in Settings -> environment -> provider default.
+ */
+export async function resolveBaseUrl(config: ModelConfig): Promise<string> {
+  if (config.provider === 'demo') return '';
+  const info = PROVIDERS[config.provider];
+  const explicit = trimSlash(config.baseUrl || '');
+  return trimSlash(explicit || (await providerBaseUrlOverride(config.provider)) || info.defaultBaseUrl);
 }
 
-function requireApiKey(config: ModelConfig): string {
-  if (config.provider === 'openai') {
-    const key = providerApiKey('openai');
-    if (!key) {
-      throw new LLMError('OpenAI API key is not set. Add it on the Settings page, or set OPENAI_API_KEY on the server.', {
-        code: 'config',
-      });
-    }
-    return key;
+async function requireApiKey(config: ModelConfig): Promise<string> {
+  if (config.provider === 'demo') return '';
+  const info = PROVIDERS[config.provider];
+  if (info.requiresBaseUrl && !(await resolveBaseUrl(config))) {
+    throw new LLMError(
+      `${info.label} needs a base URL. Add the base URL on the Settings page or in the project AI settings.`,
+      { code: 'config' },
+    );
   }
-  if (config.provider === 'anthropic') {
-    const key = providerApiKey('anthropic');
-    if (!key) {
-      throw new LLMError('Anthropic API key is not set. Add it on the Settings page, or set ANTHROPIC_API_KEY on the server.', {
-        code: 'config',
-      });
-    }
-    return key;
+  // Keys are optional for local endpoints (Ollama, custom endpoint without auth).
+  const key = await providerApiKey(config.provider);
+  if (info.keyRequired && !key) {
+    throw new LLMError(
+      `${info.label} API key is not set. Add it on the Settings page, or set ${info.envKey} on the server.`,
+      { code: 'config' },
+    );
   }
-  if (config.provider === 'custom') {
-    if (!resolveBaseUrl(config)) {
-      throw new LLMError(
-        'This project uses an OpenAI-compatible provider but has no base URL. Add the base URL on the Settings page or in the project AI settings.',
-        { code: 'config' },
-      );
+  return key;
+}
+
+interface RawResponse {
+  status: number;
+  statusText: string;
+  text: string;
+}
+
+/**
+ * Send a JSON POST without Node's built-in 5-minute fetch header timeout.
+ * Reasoning models can take longer than that to finish a non-streaming answer.
+ */
+function postJsonWithLongTimeout(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  signal?: AbortSignal,
+): Promise<RawResponse> {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const client = target.protocol === 'https:' ? https : http;
+    const request = client.request(
+      target,
+      {
+        method: 'POST',
+        headers: { ...headers, 'Content-Length': String(Buffer.byteLength(body)) },
+        timeout: 30 * 60 * 1000,
+      },
+      (response) => {
+        const chunks: Buffer[] = [];
+        response.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        response.on('end', () => {
+          resolve({
+            status: response.statusCode || 0,
+            statusText: response.statusMessage || '',
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        response.on('error', reject);
+      },
+    );
+    const onAbort = () => request.destroy(new DOMException('Aborted', 'AbortError'));
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
     }
-    // Keys are optional for OpenAI-compatible endpoints that run locally without auth.
-    return providerApiKey('custom');
-  }
-  return '';
+    request.on('error', (error) => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(error);
+    });
+    request.on('close', () => signal?.removeEventListener('abort', onAbort));
+    request.on('timeout', () => request.destroy(new Error('The provider did not respond for 30 minutes.')));
+    request.end(body);
+  });
 }
 
 async function readResponseError(provider: string, response: Response): Promise<LLMError> {
@@ -167,87 +212,148 @@ function messagesToText(messages: ProviderMessage[]): string {
 // ---------------------------------------------------------------------------
 
 async function callOpenAICompatible(request: ProviderRequest, providerLabel: string): Promise<ProviderResponse> {
-  const key = requireApiKey(request.config);
-  const base = resolveBaseUrl(request.config);
-  if (!base) throw new LLMError('No base URL is configured for the custom provider. Add it on the Settings page.', { code: 'config' });
+  const key = await requireApiKey(request.config);
+  const base = await resolveBaseUrl(request.config);
+  if (!base) throw new LLMError(`${providerLabel} needs a base URL. Add it on the Settings page.`, { code: 'config' });
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
   const wantsStream = request.stream && Boolean(request.onToken);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (key) headers.Authorization = `Bearer ${key}`;
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: request.model,
-        messages: request.messages,
-        temperature: request.temperature,
-        max_tokens: request.maxTokens,
-        stream: wantsStream,
-      }),
-      signal: request.signal,
-    });
-  } catch (error) {
-    if ((error as Error)?.name === 'AbortError') throw error;
-    throw new LLMError(`${providerLabel} could not be reached: ${(error as Error).message}`, {
-      code: 'network',
-      retryable: true,
-    });
-  }
-  if (!response.ok) throw await readResponseError(providerLabel, response);
+  const maxBudget = Math.min(MAX_OUTPUT_TOKENS, Math.max(outputBudget(request.config), request.maxTokens));
+  let maxTokens = request.maxTokens;
+  let totalInput = 0;
+  let totalOutput = 0;
 
-  const estimatedInput = estimateTokens(messagesToText(request.messages));
+  // Reasoning models can spend the whole output budget on hidden reasoning and return no text.
+  // When that happens, retry with a larger output budget (up to the configured maximum).
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const requestBody = JSON.stringify({
+      model: request.model,
+      messages: request.messages,
+      temperature: request.temperature,
+      max_tokens: maxTokens,
+      stream: wantsStream,
+    });
+    const estimatedInput = estimateTokens(messagesToText(request.messages));
+    const growBudget = (reason: string) => {
+      if (maxTokens >= maxBudget) return false;
+      console.warn(`[llm] ${providerLabel} returned ${reason} at max_tokens=${maxTokens}; retrying with max_tokens=${maxBudget}.`);
+      maxTokens = maxBudget;
+      return true;
+    };
 
-  if (!wantsStream) {
-    const json = (await response.json()) as any;
-    const text = joinText(json?.choices?.[0]?.message?.content ?? '');
-    if (!text) {
-      throw new LLMError(`${providerLabel} returned an empty response. Try again or choose another model.`, {
-        code: 'provider_error',
+    if (!wantsStream) {
+      let raw: RawResponse;
+      try {
+        raw = await postJsonWithLongTimeout(url, headers, requestBody, request.signal);
+      } catch (error) {
+        if ((error as Error)?.name === 'AbortError') throw error;
+        throw new LLMError(`${providerLabel} could not be reached: ${(error as Error).message}`, {
+          code: 'network',
+          retryable: true,
+        });
+      }
+      if (raw.status < 200 || raw.status >= 300) {
+        throw await readResponseError(
+          providerLabel,
+          new Response(raw.text, { status: raw.status, statusText: raw.statusText }),
+        );
+      }
+      let json: any;
+      try {
+        json = JSON.parse(raw.text);
+      } catch {
+        throw new LLMError(`${providerLabel} returned invalid JSON. Try again or choose another model.`, {
+          code: 'provider_error',
+          retryable: true,
+        });
+      }
+      const choice = json?.choices?.[0];
+      const text = joinText(choice?.message?.content ?? '');
+      const finishReason = String(choice?.finish_reason || '');
+      const reasoning = joinText(choice?.message?.reasoning ?? choice?.message?.reasoning_content ?? '');
+      totalInput += Number(json?.usage?.prompt_tokens ?? estimatedInput);
+      totalOutput += Number(json?.usage?.completion_tokens ?? estimateTokens(text));
+      const incomplete = !text || finishReason === 'length';
+      if (incomplete && (finishReason === 'length' || reasoning)) {
+        const usageDetail = `finish=${finishReason || 'unknown'}, completion_tokens=${json?.usage?.completion_tokens ?? 'unknown'}, reasoning_tokens=${json?.usage?.completion_tokens_details?.reasoning_tokens ?? 'unknown'}`;
+        if (growBudget(!text ? (reasoning ? `reasoning-only output (${usageDetail})` : `an empty response (${usageDetail})`) : `truncated output (${usageDetail})`)) continue;
+      }
+      if (!text) {
+        throw new LLMError(`${providerLabel} returned an empty response. Try again or choose another model.`, {
+          code: 'provider_error',
+          retryable: true,
+        });
+      }
+      return { text, inputTokens: totalInput, outputTokens: totalOutput };
+    }
+
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: requestBody,
+        signal: request.signal,
+      });
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError') throw error;
+      throw new LLMError(`${providerLabel} could not be reached: ${(error as Error).message}`, {
+        code: 'network',
         retryable: true,
       });
     }
+    if (!response.ok) throw await readResponseError(providerLabel, response);
+
+    let full = '';
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let finishReason = '';
+    let sawReasoning = false;
+    let emitted = false;
+    await readLines(response.body, (line) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) return;
+      const data = trimmed.slice(5).trim();
+      if (!data || data === '[DONE]') return;
+      try {
+        const json = JSON.parse(data);
+        if (json?.usage) {
+          inputTokens = Number(json.usage.prompt_tokens || inputTokens);
+          outputTokens = Number(json.usage.completion_tokens || outputTokens);
+        }
+        const choice = json?.choices?.[0];
+        if (choice?.finish_reason) finishReason = String(choice.finish_reason);
+        const reasoningDelta = joinText(choice?.delta?.reasoning ?? choice?.delta?.reasoning_content ?? '');
+        if (reasoningDelta) sawReasoning = true;
+        const delta = joinText(choice?.delta?.content ?? choice?.text ?? '');
+        if (delta) {
+          full += delta;
+          emitted = true;
+          request.onToken?.(delta);
+        }
+      } catch {
+        // Ignore keep-alive comments or partial provider chunks.
+      }
+    });
+    totalInput += inputTokens || estimatedInput;
+    totalOutput += outputTokens || estimateTokens(full);
+    if (!full.trim()) {
+      if (!emitted && (finishReason === 'length' || sawReasoning) && growBudget(sawReasoning ? 'reasoning-only output' : 'an empty stream')) continue;
+      throw new LLMError(`${providerLabel} returned an empty stream.`, { code: 'provider_error', retryable: true });
+    }
     return {
-      text,
-      inputTokens: Number(json?.usage?.prompt_tokens ?? estimatedInput),
-      outputTokens: Number(json?.usage?.completion_tokens ?? estimateTokens(text)),
+      text: full,
+      inputTokens: totalInput,
+      outputTokens: totalOutput,
     };
   }
 
-  let full = '';
-  let inputTokens = 0;
-  let outputTokens = 0;
-  await readLines(response.body, (line) => {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) return;
-    const data = trimmed.slice(5).trim();
-    if (!data || data === '[DONE]') return;
-    try {
-      const json = JSON.parse(data);
-      if (json?.usage) {
-        inputTokens = Number(json.usage.prompt_tokens || inputTokens);
-        outputTokens = Number(json.usage.completion_tokens || outputTokens);
-      }
-      const choice = json?.choices?.[0];
-      const delta = joinText(choice?.delta?.content ?? choice?.text ?? '');
-      if (delta) {
-        full += delta;
-        request.onToken?.(delta);
-      }
-    } catch {
-      // Ignore keep-alive comments or partial provider chunks.
-    }
+  throw new LLMError(`${providerLabel} returned an empty response after retrying with a larger output limit.`, {
+    code: 'provider_error',
+    retryable: true,
   });
-  if (!full.trim()) {
-    throw new LLMError(`${providerLabel} returned an empty stream.`, { code: 'provider_error', retryable: true });
-  }
-  return {
-    text: full,
-    inputTokens: inputTokens || estimatedInput,
-    outputTokens: outputTokens || estimateTokens(full),
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -255,8 +361,8 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
 // ---------------------------------------------------------------------------
 
 async function callAnthropic(request: ProviderRequest): Promise<ProviderResponse> {
-  const key = requireApiKey(request.config);
-  const base = resolveBaseUrl(request.config);
+  const key = await requireApiKey(request.config);
+  const base = await resolveBaseUrl(request.config);
   const url = base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
   const wantsStream = request.stream && Boolean(request.onToken);
   const system = request.messages
@@ -358,12 +464,12 @@ async function callAnthropic(request: ProviderRequest): Promise<ProviderResponse
 // ---------------------------------------------------------------------------
 
 async function callOllama(request: ProviderRequest): Promise<ProviderResponse> {
-  const base = resolveBaseUrl(request.config);
+  const base = await resolveBaseUrl(request.config);
   if (!base) throw new LLMError('OLLAMA_BASE_URL is empty.', { code: 'config' });
   const url = base.endsWith('/api/chat') ? base : `${base}/api/chat`;
   const wantsStream = request.stream && Boolean(request.onToken);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const ollamaKey = providerApiKey('ollama');
+  const ollamaKey = await providerApiKey('ollama');
   if (ollamaKey) headers.Authorization = `Bearer ${ollamaKey}`;
   const numCtx = Number(env('OLLAMA_NUM_CTX') || 16384);
 
@@ -450,11 +556,10 @@ async function callOllama(request: ProviderRequest): Promise<ProviderResponse> {
 }
 
 export async function invokeProvider(request: ProviderRequest): Promise<ProviderResponse> {
-  switch (request.config.provider) {
-    case 'openai':
-      return callOpenAICompatible(request, 'OpenAI');
-    case 'custom':
-      return callOpenAICompatible(request, 'Custom provider');
+  const info = PROVIDERS[request.config.provider];
+  switch (info.api) {
+    case 'openai-compatible':
+      return callOpenAICompatible(request, request.config.provider === 'custom' ? 'Custom provider' : info.label);
     case 'anthropic':
       return callAnthropic(request);
     case 'ollama':
@@ -473,57 +578,42 @@ export interface ProviderAvailability {
   note: string;
 }
 
-export function getProviderAvailability(): ProviderAvailability[] {
-  const notes = (provider: StoredProviderId, hasKey: boolean): string => {
-    const stored = getStoredLlmProvider(provider);
-    if (provider === 'custom') {
-      const baseUrl = stored.baseUrl || env('CUSTOM_LLM_BASE_URL');
-      if (!baseUrl) return 'Add base URL in Settings';
-      if (stored.apiKey) return 'Saved in Settings';
-      if (hasKey) return 'Key detected';
-      return 'Endpoint saved · key optional';
+export async function getProviderAvailability(): Promise<ProviderAvailability[]> {
+  const storedById = Object.fromEntries(
+    await Promise.all(STORED_PROVIDER_IDS.map(async (id) => [id, await getStoredLlmProvider(id)] as const)),
+  ) as Record<StoredProviderId, StoredLlmProviderSettings>;
+
+  const build = (id: StoredProviderId): ProviderAvailability => {
+    const info = PROVIDERS[id];
+    const stored = storedById[id];
+    const envKey = env(PROVIDER_ENV[id].key);
+    const key = stored.apiKey || envKey;
+    const baseUrl = stored.baseUrl || env(PROVIDER_ENV[id].baseUrl) || info.defaultBaseUrl;
+    let note: string;
+    if (id === 'custom') {
+      if (!baseUrl) note = 'Add base URL in Settings';
+      else if (stored.apiKey) note = 'Saved in Settings';
+      else if (envKey) note = 'Key detected';
+      else note = 'Endpoint saved · key optional';
+    } else if (id === 'ollama') {
+      note = stored.baseUrl ? 'Endpoint saved in Settings' : 'Local endpoint (no key needed)';
+    } else if (stored.apiKey) {
+      note = 'Key saved in Settings';
+    } else if (envKey) {
+      note = 'Key detected';
+    } else {
+      note = 'Add key in Settings';
     }
-    if (provider === 'ollama') return stored.baseUrl ? 'Endpoint saved in Settings' : 'Local endpoint (no key needed)';
-    if (stored.apiKey) return 'Key saved in Settings';
-    if (hasKey) return 'Key detected';
-    return provider === 'openai' ? 'Add key in Settings' : 'Add key in Settings';
+
+    const missing: string[] = [];
+    if (info.requiresBaseUrl && !baseUrl) missing.push('base URL');
+    if (info.keyRequired && !key) missing.push(`${info.label} API key`);
+    const configured = info.requiresBaseUrl ? Boolean(baseUrl) : info.keyRequired ? Boolean(key) : true;
+    return { id, configured, missing, envBaseUrl: baseUrl, requiresBaseUrl: info.requiresBaseUrl, note };
   };
-  const openaiKey = providerApiKey('openai');
-  const anthropicKey = providerApiKey('anthropic');
-  const customBaseUrl = providerBaseUrlOverride('custom');
+
   return [
     { id: 'demo', configured: true, missing: [], envBaseUrl: '', requiresBaseUrl: false, note: 'No key needed' },
-    {
-      id: 'openai',
-      configured: Boolean(openaiKey),
-      missing: openaiKey ? [] : ['OpenAI API key'],
-      envBaseUrl: providerBaseUrlOverride('openai') || 'https://api.openai.com/v1',
-      requiresBaseUrl: false,
-      note: notes('openai', Boolean(openaiKey)),
-    },
-    {
-      id: 'anthropic',
-      configured: Boolean(anthropicKey),
-      missing: anthropicKey ? [] : ['Anthropic API key'],
-      envBaseUrl: providerBaseUrlOverride('anthropic') || 'https://api.anthropic.com',
-      requiresBaseUrl: false,
-      note: notes('anthropic', Boolean(anthropicKey)),
-    },
-    {
-      id: 'ollama',
-      configured: true,
-      missing: [],
-      envBaseUrl: providerBaseUrlOverride('ollama') || 'http://localhost:11434',
-      requiresBaseUrl: false,
-      note: notes('ollama', true),
-    },
-    {
-      id: 'custom',
-      configured: Boolean(customBaseUrl),
-      missing: customBaseUrl ? [] : ['base URL'],
-      envBaseUrl: customBaseUrl,
-      requiresBaseUrl: true,
-      note: notes('custom', Boolean(providerApiKey('custom'))),
-    },
+    ...STORED_PROVIDER_IDS.map(build),
   ];
 }

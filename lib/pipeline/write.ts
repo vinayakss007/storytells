@@ -16,6 +16,8 @@ import {
   auditSystemPrompt,
   auditUserPrompt,
   capMaxTokens,
+  expansionSystemPrompt,
+  expansionUserPrompt,
   maxTokensForChapter,
   modelForStage,
   revisionSystemPrompt,
@@ -25,6 +27,7 @@ import {
   writingUserPrompt,
 } from './prompts';
 import { buildChapterContext } from './context';
+import { ensurePreviousWorkReady } from './preflight';
 import {
   allChaptersCompleted,
   captureMemoryState,
@@ -234,6 +237,10 @@ export async function runChapterPipeline(
     }
   }
 
+  // Check previous chapters before calling a model. Auto-write repairs stale
+  // memory inside the background job; interactive writes require it to be clean.
+  await ensurePreviousWorkReady(projectId, chapterNumber, { repair: false, jobId: options.jobId ?? null, signal: options.signal });
+
   const priorStatus = project.status;
   const jobId = options.jobId ?? null;
   const manual = !jobId;
@@ -326,6 +333,66 @@ export async function runChapterPipeline(
     let currentWords = countWords(currentProse);
     const initialProse = currentProse;
 
+    // ---- Stage 2b: automatic length top-up (live providers only) ----
+    // Models sometimes return a complete chapter that is under the planned word count.
+    // Expand it automatically so one-prompt runs reach the target without user action.
+    // The offline Demo writer is exempt because its prose is intentionally short.
+    const targetWords = project.wordsPerChapter;
+    const expansionThreshold = Math.max(50, Math.round(targetWords * 0.05));
+    if (project.modelConfig.provider !== 'demo' && targetWords - currentWords >= expansionThreshold) {
+      const onExpandUsage = (usage: LLMUsage) => {
+        recordUsage({
+          projectId,
+          jobId,
+          chapterNumber,
+          stage: 'expand',
+          provider: project.modelConfig.provider,
+          model: writingModel,
+          inputTokens: usage.inputTokens,
+          outputTokens: usage.outputTokens,
+          costUsd: usage.costUsd,
+        });
+      };
+      for (let pass = 1; pass <= 2; pass++) {
+        if (targetWords - currentWords < expansionThreshold) break;
+        emit({
+          type: 'status',
+          stage: 'writing',
+          message: `Chapter ${chapterNumber} is ${currentWords} words. Expanding toward the ${targetWords}-word target (pass ${pass} of 2)…`,
+          chapter: chapterNumber,
+        });
+        try {
+          const expandedResult = await callText({
+            config: project.modelConfig,
+            model: writingModel,
+            system: expansionSystemPrompt(project, chapterNumber),
+            user: expansionUserPrompt(context, currentProse, currentWords),
+            temperature: writingTemperature(project.modelConfig),
+            maxTokens: maxTokensForChapter(project),
+            stage: 'expand',
+            signal: options.signal,
+            onUsage: onExpandUsage,
+            demo: () => currentProse,
+          });
+          const expandedProse = normalizeChapterProse(expandedResult.text);
+          const expandedWords = countWords(expandedProse);
+          if (!expandedProse || expandedWords <= currentWords) break;
+          currentProse = expandedProse;
+          currentWords = expandedWords;
+          updateChapter(chapter.id, { content: currentProse, wordCount: currentWords });
+        } catch (error) {
+          if ((error as Error)?.name === 'AbortError' || options.signal?.aborted) throw error;
+          warning = [
+            warning,
+            `Chapter ${chapterNumber} length expansion failed: ${errorMessage(error)}. The draft was kept at ${currentWords} words.`,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          break;
+        }
+      }
+    }
+
     updateChapter(chapter.id, { content: currentProse, wordCount: currentWords, status: 'auditing' });
     emit({ type: 'draft', content: currentProse, wordCount: currentWords });
 
@@ -334,6 +401,7 @@ export async function runChapterPipeline(
     let auditPasses = 0;
     let initialPassed = false;
     let lastAudit: AuditOutcome | null = null;
+    let auditError: string | null = null;
     let rewriteFailed: string | null = null;
 
     for (let pass = 0; pass < 2; pass++) {
@@ -348,8 +416,11 @@ export async function runChapterPipeline(
       try {
         audit = await performAudit({ project, context, prose: currentProse, jobId, signal: options.signal });
       } catch (error) {
+        if ((error as Error)?.name === 'AbortError' || options.signal?.aborted) throw error;
         // If the auditor cannot be reached, keep the drafted chapter and surface a warning.
-        warning = `Continuity audit could not complete: ${errorMessage(error)}`;
+        // The report must not claim the chapter passed: no audit verdict exists.
+        auditError = errorMessage(error);
+        warning = [warning, `Continuity audit could not complete: ${auditError}`].filter(Boolean).join(' ');
         lastAudit = { passed: false, issues: [] };
         if (pass === 0) initialPassed = false;
         break;
@@ -386,6 +457,7 @@ export async function runChapterPipeline(
         updateChapter(chapter.id, { content: currentProse, wordCount: currentWords });
         emit({ type: 'rewrite', content: currentProse, wordCount: currentWords, attempts: rewriteAttempts });
       } catch (error) {
+        if ((error as Error)?.name === 'AbortError' || options.signal?.aborted) throw error;
         rewriteFailed = `The auto-fix pass failed: ${errorMessage(error)}`;
         break;
       }
@@ -394,13 +466,14 @@ export async function runChapterPipeline(
     const issues = lastAudit?.issues || [];
     const criticalRemaining = issues.filter((issue) => issue.severity === 'critical').length;
     const report: ContinuityReport = {
-      passed: criticalRemaining === 0,
+      passed: !auditError && criticalRemaining === 0,
       issues,
       initial_passed: initialPassed,
       rewrite_attempts: rewriteAttempts,
       audit_passes: auditPasses,
       unresolved_critical: criticalRemaining,
       rewritten: currentProse !== initialProse,
+      ...(auditError ? { audit_error: auditError } : {}),
     };
     if (rewriteFailed) {
       warning = [warning, rewriteFailed].filter(Boolean).join(' ');
@@ -431,6 +504,7 @@ export async function runChapterPipeline(
         signal: options.signal,
       });
     } catch (error) {
+      if ((error as Error)?.name === 'AbortError' || options.signal?.aborted) throw error;
       // Do not lose a finished chapter because the archivist call failed.
       warning = [warning, `Memory extraction failed: ${errorMessage(error)}`].filter(Boolean).join(' ');
       extraction = {
@@ -440,6 +514,8 @@ export async function runChapterPipeline(
         new_lore: [],
         plot_threads_opened: [],
         plot_threads_resolved: [],
+        guide_additions: [],
+        next_chapter_seed: '',
       };
     }
 

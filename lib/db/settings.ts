@@ -1,11 +1,24 @@
-import { getDb, nowIso } from './index';
+import { getDb, nowIso, transaction } from './index';
 
 /**
- * Server-side app settings, stored as key/value rows in SQLite.
+ * Server-side app settings, stored as key/value rows in the local SQLite database.
  * API keys written here never leave the server: read routes return masked hints only.
  */
 
-export const STORED_PROVIDER_IDS = ['custom', 'openai', 'anthropic', 'ollama'] as const;
+export const STORED_PROVIDER_IDS = [
+  'custom',
+  'openai',
+  'anthropic',
+  'gemini',
+  'deepseek',
+  'mistral',
+  'groq',
+  'xai',
+  'openrouter',
+  'together',
+  'perplexity',
+  'ollama',
+] as const;
 export type StoredProviderId = (typeof STORED_PROVIDER_IDS)[number];
 
 export interface StoredModelDefaults {
@@ -31,7 +44,9 @@ function prefixFor(provider: StoredProviderId): string {
 }
 
 function readSetting(key: string): string {
-  const row = getDb().prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as { value: string } | undefined;
+  const row = getDb().prepare('SELECT value FROM app_settings WHERE key = ?').get(key) as
+    | { value: string }
+    | undefined;
   return row?.value ?? '';
 }
 
@@ -48,23 +63,28 @@ function deleteSetting(key: string): void {
   getDb().prepare('DELETE FROM app_settings WHERE key = ?').run(key);
 }
 
-export function getStoredLlmProvider(provider: StoredProviderId): StoredLlmProviderSettings {
-  const prefix = prefixFor(provider);
-  let models: StoredModelDefaults = {};
-  const rawModels = readSetting(`${prefix}.models`);
-  if (rawModels) {
-    try {
-      const parsed = JSON.parse(rawModels);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) models = parsed as StoredModelDefaults;
-    } catch {
-      // Ignore corrupt JSON and fall back to catalog defaults.
-    }
+function parseModels(rawModels: string): StoredModelDefaults {
+  if (!rawModels) return {};
+  try {
+    const parsed = JSON.parse(rawModels);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as StoredModelDefaults;
+  } catch {
+    // Ignore corrupt JSON and fall back to catalog defaults.
   }
+  return {};
+}
+
+function readProvider(provider: StoredProviderId): StoredLlmProviderSettings {
+  const prefix = prefixFor(provider);
   return {
     apiKey: readSetting(`${prefix}.apiKey`),
     baseUrl: readSetting(`${prefix}.baseUrl`),
-    models,
+    models: parseModels(readSetting(`${prefix}.models`)),
   };
+}
+
+export async function getStoredLlmProvider(provider: StoredProviderId): Promise<StoredLlmProviderSettings> {
+  return readProvider(provider);
 }
 
 /**
@@ -73,14 +93,12 @@ export function getStoredLlmProvider(provider: StoredProviderId): StoredLlmProvi
  * - baseUrl: a string replaces the saved override; an empty string clears it.
  * - models: merged over previously saved defaults.
  */
-export function saveStoredLlmProvider(
+export async function saveStoredLlmProvider(
   provider: StoredProviderId,
   patch: { apiKey?: string; baseUrl?: string; models?: StoredModelDefaults },
-): void {
+): Promise<void> {
   const prefix = prefixFor(provider);
-  const db = getDb();
-  db.exec('BEGIN IMMEDIATE');
-  try {
+  transaction(getDb(), () => {
     if (patch.apiKey !== undefined && patch.apiKey !== '') {
       writeSetting(`${prefix}.apiKey`, patch.apiKey);
     }
@@ -89,16 +107,48 @@ export function saveStoredLlmProvider(
       else writeSetting(`${prefix}.baseUrl`, patch.baseUrl);
     }
     if (patch.models !== undefined) {
-      const merged = { ...getStoredLlmProvider(provider).models, ...patch.models };
+      const merged = { ...readProvider(provider).models, ...patch.models };
       writeSetting(`${prefix}.models`, JSON.stringify(merged));
     }
-    db.exec('COMMIT');
-  } catch (error) {
-    db.exec('ROLLBACK');
-    throw error;
-  }
+  });
 }
 
-export function clearStoredLlmKey(provider: StoredProviderId): void {
+export async function clearStoredLlmKey(provider: StoredProviderId): Promise<void> {
   deleteSetting(`${prefixFor(provider)}.apiKey`);
+}
+
+// ---------------------------------------------------------------------------
+// Web research search settings
+// ---------------------------------------------------------------------------
+
+export const SEARCH_PROVIDER_IDS = ['wikipedia', 'tavily', 'brave', 'novada'] as const;
+export type SearchProviderId = (typeof SEARCH_PROVIDER_IDS)[number];
+
+export function isSearchProviderId(value: string): value is SearchProviderId {
+  return (SEARCH_PROVIDER_IDS as readonly string[]).includes(value);
+}
+
+export interface StoredSearchSettings {
+  /** Stored provider id, or empty when the user has not chosen one yet. */
+  provider: string;
+  keys: Record<SearchProviderId, string>;
+}
+
+export async function getStoredSearchSettings(): Promise<StoredSearchSettings> {
+  const keys = {} as Record<SearchProviderId, string>;
+  for (const id of SEARCH_PROVIDER_IDS) keys[id] = readSetting(`search.${id}.apiKey`);
+  return { provider: readSetting('search.provider'), keys };
+}
+
+export async function saveStoredSearchProvider(provider: SearchProviderId): Promise<void> {
+  writeSetting('search.provider', provider);
+}
+
+export async function saveStoredSearchKey(provider: SearchProviderId, apiKey: string): Promise<void> {
+  if (apiKey) writeSetting(`search.${provider}.apiKey`, apiKey);
+}
+
+/** Remove only the saved search key for this provider; keep the provider choice. */
+export async function clearStoredSearchKey(provider: SearchProviderId): Promise<void> {
+  deleteSetting(`search.${provider}.apiKey`);
 }

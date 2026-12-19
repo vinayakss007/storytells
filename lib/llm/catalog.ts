@@ -1,11 +1,16 @@
 import type { ModelConfig, ProviderId } from '@/lib/types';
+import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS } from './limits';
+
+export type ProviderApi = 'demo' | 'openai-compatible' | 'anthropic' | 'ollama';
 
 export interface ProviderInfo {
   id: ProviderId;
   label: string;
   description: string;
+  api: ProviderApi;
   envKey: string | null;
-  optionalKey?: boolean;
+  envBaseUrl: string | null;
+  keyRequired: boolean;
   requiresBaseUrl: boolean;
   defaultBaseUrl: string;
   defaultModels: {
@@ -23,7 +28,10 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     id: 'demo',
     label: 'Demo writer',
     description: 'Offline story engine for exploring the full workflow. No AI model is called and cost is $0.',
+    api: 'demo',
     envKey: null,
+    envBaseUrl: null,
+    keyRequired: false,
     requiresBaseUrl: false,
     defaultBaseUrl: '',
     defaultModels: {
@@ -39,7 +47,10 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     id: 'openai',
     label: 'OpenAI',
     description: 'GPT models through the official OpenAI API.',
+    api: 'openai-compatible',
     envKey: 'OPENAI_API_KEY',
+    envBaseUrl: 'OPENAI_BASE_URL',
+    keyRequired: true,
     requiresBaseUrl: false,
     defaultBaseUrl: 'https://api.openai.com/v1',
     defaultModels: {
@@ -55,7 +66,10 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     id: 'anthropic',
     label: 'Anthropic',
     description: 'Claude models through the Anthropic Messages API.',
+    api: 'anthropic',
     envKey: 'ANTHROPIC_API_KEY',
+    envBaseUrl: 'ANTHROPIC_BASE_URL',
+    keyRequired: true,
     requiresBaseUrl: false,
     defaultBaseUrl: 'https://api.anthropic.com',
     defaultModels: {
@@ -67,11 +81,166 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     },
     pricingNote: 'Estimated with the built-in price table; check your provider bill for exact costs.',
   },
+  gemini: {
+    id: 'gemini',
+    label: 'Google Gemini',
+    description: 'Gemini models through Google AI Studio, using the OpenAI-compatible endpoint.',
+    api: 'openai-compatible',
+    envKey: 'GEMINI_API_KEY',
+    envBaseUrl: 'GEMINI_BASE_URL',
+    keyRequired: true,
+    requiresBaseUrl: false,
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    defaultModels: {
+      blueprintModel: 'gemini-2.5-pro',
+      writingModel: 'gemini-2.5-pro',
+      auditModel: 'gemini-2.5-flash',
+      memoryModel: 'gemini-2.5-flash',
+      inlineModel: 'gemini-2.5-flash',
+    },
+    pricingNote: 'Estimated with the built-in price table; check your Google AI bill for exact costs.',
+  },
+  deepseek: {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    description: 'DeepSeek chat and reasoner models through the DeepSeek API.',
+    api: 'openai-compatible',
+    envKey: 'DEEPSEEK_API_KEY',
+    envBaseUrl: 'DEEPSEEK_BASE_URL',
+    keyRequired: true,
+    requiresBaseUrl: false,
+    defaultBaseUrl: 'https://api.deepseek.com/v1',
+    defaultModels: {
+      blueprintModel: 'deepseek-chat',
+      writingModel: 'deepseek-chat',
+      auditModel: 'deepseek-chat',
+      memoryModel: 'deepseek-chat',
+      inlineModel: 'deepseek-chat',
+    },
+    pricingNote: 'Estimated with the built-in price table; check your DeepSeek bill for exact costs.',
+  },
+  mistral: {
+    id: 'mistral',
+    label: 'Mistral AI',
+    description: 'Mistral models through the Mistral API.',
+    api: 'openai-compatible',
+    envKey: 'MISTRAL_API_KEY',
+    envBaseUrl: 'MISTRAL_BASE_URL',
+    keyRequired: true,
+    requiresBaseUrl: false,
+    defaultBaseUrl: 'https://api.mistral.ai/v1',
+    defaultModels: {
+      blueprintModel: 'mistral-large-latest',
+      writingModel: 'mistral-large-latest',
+      auditModel: 'mistral-small-latest',
+      memoryModel: 'mistral-small-latest',
+      inlineModel: 'mistral-small-latest',
+    },
+    pricingNote: 'Cost is not in the built-in price table, so estimates show $0; check your Mistral bill.',
+  },
+  groq: {
+    id: 'groq',
+    label: 'Groq',
+    description: 'Fast open models on GroqCloud, using its OpenAI-compatible endpoint.',
+    api: 'openai-compatible',
+    envKey: 'GROQ_API_KEY',
+    envBaseUrl: 'GROQ_BASE_URL',
+    keyRequired: true,
+    requiresBaseUrl: false,
+    defaultBaseUrl: 'https://api.groq.com/openai/v1',
+    defaultModels: {
+      blueprintModel: 'llama-3.3-70b-versatile',
+      writingModel: 'llama-3.3-70b-versatile',
+      auditModel: 'llama-3.1-8b-instant',
+      memoryModel: 'llama-3.1-8b-instant',
+      inlineModel: 'llama-3.1-8b-instant',
+    },
+    pricingNote: 'Cost is not in the built-in price table, so estimates show $0; check your Groq bill.',
+  },
+  xai: {
+    id: 'xai',
+    label: 'xAI (Grok)',
+    description: 'Grok models through the xAI API.',
+    api: 'openai-compatible',
+    envKey: 'XAI_API_KEY',
+    envBaseUrl: 'XAI_BASE_URL',
+    keyRequired: true,
+    requiresBaseUrl: false,
+    defaultBaseUrl: 'https://api.x.ai/v1',
+    defaultModels: {
+      blueprintModel: 'grok-4',
+      writingModel: 'grok-4',
+      auditModel: 'grok-3-mini',
+      memoryModel: 'grok-3-mini',
+      inlineModel: 'grok-3-mini',
+    },
+    pricingNote: 'Cost is not in the built-in price table, so estimates show $0; check your xAI bill.',
+  },
+  openrouter: {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    description: 'One API key for models from many providers through OpenRouter.',
+    api: 'openai-compatible',
+    envKey: 'OPENROUTER_API_KEY',
+    envBaseUrl: 'OPENROUTER_BASE_URL',
+    keyRequired: true,
+    requiresBaseUrl: false,
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    defaultModels: {
+      blueprintModel: 'openai/gpt-4.1',
+      writingModel: 'openai/gpt-4.1',
+      auditModel: 'openai/gpt-4.1-mini',
+      memoryModel: 'openai/gpt-4.1-mini',
+      inlineModel: 'openai/gpt-4.1-mini',
+    },
+    pricingNote: 'Cost is not in the built-in price table for OpenRouter model IDs, so estimates show $0; check your OpenRouter bill.',
+  },
+  together: {
+    id: 'together',
+    label: 'Together AI',
+    description: 'Open models through Together AI, using its OpenAI-compatible endpoint.',
+    api: 'openai-compatible',
+    envKey: 'TOGETHER_API_KEY',
+    envBaseUrl: 'TOGETHER_BASE_URL',
+    keyRequired: true,
+    requiresBaseUrl: false,
+    defaultBaseUrl: 'https://api.together.xyz/v1',
+    defaultModels: {
+      blueprintModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+      writingModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo',
+      auditModel: 'meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo',
+      memoryModel: 'meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo',
+      inlineModel: 'meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo',
+    },
+    pricingNote: 'Cost is not in the built-in price table, so estimates show $0; check your Together AI bill.',
+  },
+  perplexity: {
+    id: 'perplexity',
+    label: 'Perplexity',
+    description: 'Sonar models with built-in web search through the Perplexity API.',
+    api: 'openai-compatible',
+    envKey: 'PERPLEXITY_API_KEY',
+    envBaseUrl: 'PERPLEXITY_BASE_URL',
+    keyRequired: true,
+    requiresBaseUrl: false,
+    defaultBaseUrl: 'https://api.perplexity.ai',
+    defaultModels: {
+      blueprintModel: 'sonar-pro',
+      writingModel: 'sonar-pro',
+      auditModel: 'sonar',
+      memoryModel: 'sonar',
+      inlineModel: 'sonar',
+    },
+    pricingNote: 'Cost is not in the built-in price table, so estimates show $0; check your Perplexity bill.',
+  },
   ollama: {
     id: 'ollama',
     label: 'Ollama (local)',
     description: 'Run open models on your own machine. No API key is needed.',
-    envKey: null,
+    api: 'ollama',
+    envKey: 'OLLAMA_API_KEY',
+    envBaseUrl: 'OLLAMA_BASE_URL',
+    keyRequired: false,
     requiresBaseUrl: false,
     defaultBaseUrl: 'http://localhost:11434',
     defaultModels: {
@@ -86,8 +255,11 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
   custom: {
     id: 'custom',
     label: 'Custom OpenAI-compatible',
-    description: 'Any /chat/completions endpoint: BytePlus ModelArk, OpenRouter, LiteLLM, vLLM, and others.',
+    description: 'Any /chat/completions endpoint: FreeAI, BytePlus ModelArk, OpenRouter, LiteLLM, vLLM, and others.',
+    api: 'openai-compatible',
     envKey: 'CUSTOM_LLM_API_KEY',
+    envBaseUrl: 'CUSTOM_LLM_BASE_URL',
+    keyRequired: false,
     requiresBaseUrl: true,
     defaultBaseUrl: '',
     defaultModels: {
@@ -105,6 +277,14 @@ export const PROVIDER_LIST: ProviderInfo[] = [
   PROVIDERS.demo,
   PROVIDERS.openai,
   PROVIDERS.anthropic,
+  PROVIDERS.gemini,
+  PROVIDERS.deepseek,
+  PROVIDERS.mistral,
+  PROVIDERS.groq,
+  PROVIDERS.xai,
+  PROVIDERS.openrouter,
+  PROVIDERS.together,
+  PROVIDERS.perplexity,
   PROVIDERS.ollama,
   PROVIDERS.custom,
 ];
@@ -116,7 +296,8 @@ export function defaultModelConfig(provider: ProviderId, baseUrl?: string): Mode
     baseUrl: baseUrl ?? (provider === 'demo' ? '' : info.defaultBaseUrl),
     ...info.defaultModels,
     writingTemperature: 0.8,
-    maxOutputTokens: 16000,
+    contextWindow: DEFAULT_CONTEXT_WINDOW,
+    maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
   };
 }
 

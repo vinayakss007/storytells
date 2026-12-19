@@ -1,9 +1,18 @@
 'use client';
 
-import { AlertTriangle, CheckCircle2, ChevronDown, Cpu } from 'lucide-react';
+import { useState } from 'react';
+import { AlertTriangle, CheckCircle2, ChevronDown, Cpu, RefreshCw } from 'lucide-react';
 import type { ClientProvider } from '@/lib/client/types';
 import type { ModelConfig, ProviderId } from '@/lib/types';
-import { cn } from '@/lib/utils';
+import { apiFetch, errorMessage } from '@/lib/client/api';
+import {
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_MAX_OUTPUT_TOKENS,
+  MAX_CONTEXT_WINDOW,
+  MAX_OUTPUT_TOKENS,
+  MIN_OUTPUT_TOKENS,
+} from '@/lib/llm/limits';
+import { cn, formatNumber } from '@/lib/utils';
 
 export function ModelSettings({
   config,
@@ -19,6 +28,9 @@ export function ModelSettings({
   title?: string;
 }) {
   const selected = providers.find((p) => p.id === config.provider) || providers[0];
+  const [detecting, setDetecting] = useState(false);
+  const [detectMessage, setDetectMessage] = useState<string | null>(null);
+  const contextWindow = config.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 
   const chooseProvider = (id: ProviderId) => {
     if (disabled) return;
@@ -33,13 +45,58 @@ export function ModelSettings({
       memoryModel: info.defaultModels.memoryModel,
       inlineModel: info.defaultModels.inlineModel,
       writingTemperature: config.writingTemperature ?? 0.8,
-      maxOutputTokens: config.maxOutputTokens ?? 16000,
+      contextWindow,
+      maxOutputTokens: Math.min(config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS, contextWindow),
     });
   };
 
   const update = (patch: Partial<ModelConfig>) => {
     if (disabled) return;
     onChange({ ...config, ...patch });
+  };
+
+  const detectContextWindow = async () => {
+    if (disabled || detecting) return;
+    setDetecting(true);
+    setDetectMessage(null);
+    try {
+      const params = new URLSearchParams({ provider: config.provider });
+      if (config.baseUrl?.trim()) params.set('baseUrl', config.baseUrl.trim());
+      const data = await apiFetch<{ models: Array<{ id: string; contextLength: number | null }> }>(
+        `/api/models?${params.toString()}`,
+      );
+      const wanted = [
+        config.blueprintModel,
+        config.writingModel,
+        config.auditModel,
+        config.memoryModel,
+        config.inlineModel || config.writingModel,
+      ]
+        .map((name) => name.trim())
+        .filter(Boolean);
+      const found = data.models.filter(
+        (model) => wanted.includes(model.id) && model.contextLength && model.contextLength > 0,
+      );
+      if (!found.length) {
+        setDetectMessage('The provider did not report a context window for these models. Enter it manually.');
+        return;
+      }
+      const detected = Math.min(
+        MAX_CONTEXT_WINDOW,
+        Math.max(MIN_OUTPUT_TOKENS, Math.min(...found.map((model) => model.contextLength as number))),
+      );
+      update({
+        contextWindow: detected,
+        maxOutputTokens: Math.min(config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS, detected),
+      });
+      setDetectMessage(
+        `Detected ${formatNumber(detected)} tokens for ${found.length} model${found.length === 1 ? '' : 's'}.`,
+      );
+    } catch (error) {
+      setDetectMessage(errorMessage(error));
+    } finally {
+      setDetecting(false);
+    }
   };
 
   return (
@@ -200,18 +257,40 @@ export function ModelSettings({
               </div>
               <div className="field-row">
                 <div className="field">
-                  <label className="label" htmlFor="model-inline">Inline edit model</label>
-                  <input
-                    id="model-inline"
-                    className="input"
-                    value={config.inlineModel || ''}
-                    onChange={(event) => update({ inlineModel: event.target.value })}
-                    placeholder={config.writingModel}
-                    disabled={disabled}
-                    spellCheck={false}
-                    autoComplete="off"
-                  />
-                  <p className="hint">Selection tools: Rewrite, Expand, Dialogue, Pacing, Tone.</p>
+                  <label className="label" htmlFor="model-context-window">Context window</label>
+                  <div className="model-detect-row">
+                    <input
+                      id="model-context-window"
+                      className="input"
+                      type="number"
+                      min={MIN_OUTPUT_TOKENS}
+                      max={MAX_CONTEXT_WINDOW}
+                      step={1000}
+                      value={contextWindow}
+                      onChange={(event) => update({ contextWindow: Number(event.target.value) || DEFAULT_CONTEXT_WINDOW })}
+                      onBlur={() => {
+                        const clamped = Math.min(MAX_CONTEXT_WINDOW, Math.max(MIN_OUTPUT_TOKENS, Math.round(contextWindow)));
+                        update({
+                          contextWindow: clamped,
+                          maxOutputTokens: Math.min(config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS, clamped),
+                        });
+                      }}
+                      disabled={disabled}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => void detectContextWindow()}
+                      disabled={disabled || detecting}
+                      title="Read the context window from the provider model list"
+                    >
+                      <RefreshCw size={14} aria-hidden /> {detecting ? 'Detecting…' : 'Detect'}
+                    </button>
+                  </div>
+                  <p className="hint">
+                    Model context window in tokens. For a 1M-context model, set 1,000,000. Output tokens cannot exceed this.
+                  </p>
+                  {detectMessage ? <p className="hint">{detectMessage}</p> : null}
                 </div>
                 <div className="field">
                   <label className="label" htmlFor="model-max-tokens">Max output tokens</label>
@@ -219,15 +298,39 @@ export function ModelSettings({
                     id="model-max-tokens"
                     className="input"
                     type="number"
-                    min={1000}
-                    max={64000}
+                    min={MIN_OUTPUT_TOKENS}
+                    max={Math.min(MAX_OUTPUT_TOKENS, contextWindow)}
                     step={500}
-                    value={config.maxOutputTokens ?? 16000}
-                    onChange={(event) => update({ maxOutputTokens: Number(event.target.value) || 16000 })}
+                    value={config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS}
+                    onChange={(event) => update({ maxOutputTokens: Number(event.target.value) || DEFAULT_MAX_OUTPUT_TOKENS })}
+                    onBlur={() => {
+                      const clamped = Math.min(
+                        MAX_OUTPUT_TOKENS,
+                        contextWindow,
+                        Math.max(MIN_OUTPUT_TOKENS, Math.round(config.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS)),
+                      );
+                      update({ maxOutputTokens: clamped });
+                    }}
                     disabled={disabled}
                   />
-                  <p className="hint">Upper bound for any single model call.</p>
+                  <p className="hint">
+                    Upper bound for one model call. It can go up to the context window (max 1,000,000).
+                  </p>
                 </div>
+              </div>
+              <div className="field">
+                <label className="label" htmlFor="model-inline">Inline edit model</label>
+                <input
+                  id="model-inline"
+                  className="input"
+                  value={config.inlineModel || ''}
+                  onChange={(event) => update({ inlineModel: event.target.value })}
+                  placeholder={config.writingModel}
+                  disabled={disabled}
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+                <p className="hint">Selection tools: Rewrite, Expand, Dialogue, Pacing, Tone.</p>
               </div>
               {selected ? <p className="hint pricing-note">{selected.pricingNote}</p> : null}
             </div>

@@ -1327,6 +1327,7 @@ export interface DemoMemoryInput {
   threads: PlotThread[];
   loreTitles: string[];
   content: string;
+  nextBeatSheet?: ChapterBeatSheet | null;
 }
 
 export function demoMemoryExtraction(input: DemoMemoryInput): MemoryExtraction {
@@ -1480,6 +1481,17 @@ export function demoMemoryExtraction(input: DemoMemoryInput): MemoryExtraction {
   });
   const chapterSummary = clampWords(summaryParts.join(' '), 150);
 
+  const lastOutcome = bs.beats[bs.beats.length - 1]?.outcome || bs.ending_hook;
+  const guideAdditions = [sentence(lastOutcome), sentence(bs.ending_hook)]
+    .map((line) => line.trim().slice(0, 300))
+    .filter((line, index, list) => line && list.indexOf(line) === index)
+    .slice(0, 5);
+  const nextSeed = input.nextBeatSheet
+    ? sentence(
+        `At the end of Chapter ${n}, ${pFirst}'s last step was this: ${stripEnd(lastOutcome)}. Chapter ${n + 1} ("${input.nextBeatSheet.title}") must open with: ${input.nextBeatSheet.beats[0]?.goal || input.nextBeatSheet.ending_hook}.`,
+      ).slice(0, 600)
+    : '';
+
   return {
     chapter_summary: chapterSummary,
     timeline_marker: bs.timeline_marker,
@@ -1487,6 +1499,8 @@ export function demoMemoryExtraction(input: DemoMemoryInput): MemoryExtraction {
     new_lore: newLore,
     plot_threads_opened: [],
     plot_threads_resolved: resolvedIds,
+    guide_additions: guideAdditions,
+    next_chapter_seed: nextSeed,
   };
 }
 

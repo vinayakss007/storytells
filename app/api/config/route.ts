@@ -19,9 +19,11 @@ import type { ProviderId } from '@/lib/types';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-function storedProviderDefaults(provider: ProviderId): { baseUrl: string; models: Partial<SettingsModelDefaults> } {
+async function storedProviderDefaults(
+  provider: ProviderId,
+): Promise<{ baseUrl: string; models: Partial<SettingsModelDefaults> }> {
   if (provider === 'demo') return { baseUrl: '', models: {} };
-  const stored = getStoredLlmProvider(provider);
+  const stored = await getStoredLlmProvider(provider);
   return {
     baseUrl: stored.baseUrl || envValue(PROVIDER_ENV[provider].baseUrl),
     models: stored.models,
@@ -29,14 +31,15 @@ function storedProviderDefaults(provider: ProviderId): { baseUrl: string; models
 }
 
 export async function GET(): Promise<NextResponse> {
-  const availability = getProviderAvailability();
-  const defaultProvider = resolveDefaultProvider();
+  const availability = await getProviderAvailability();
+  const defaultProvider = await resolveDefaultProvider();
+  const storedByProvider = await Promise.all(PROVIDER_LIST.map((provider) => storedProviderDefaults(provider.id)));
   return NextResponse.json({
     defaultProvider,
-    defaultConfig: defaultProviderConfig(defaultProvider),
-    providers: PROVIDER_LIST.map((provider) => {
+    defaultConfig: await defaultProviderConfig(defaultProvider),
+    providers: PROVIDER_LIST.map((provider, index) => {
       const status = availability.find((a) => a.id === provider.id);
-      const stored = storedProviderDefaults(provider.id);
+      const stored = storedByProvider[index];
       return {
         ...provider,
         // Saved Settings values fill the wizard for new projects; each project can still override them.

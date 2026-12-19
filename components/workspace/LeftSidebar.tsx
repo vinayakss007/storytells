@@ -1,11 +1,13 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   BookOpen,
   CheckCircle2,
+  ExternalLink,
   GitBranch,
+  Globe,
   Library,
   MapPin,
   Pause,
@@ -34,7 +36,7 @@ import { cn, formatNumber, relativeTime, truncate } from '@/lib/utils';
 import { Spinner } from '@/components/Spinner';
 import { StatusBadge } from '@/components/StatusBadge';
 
-type LeftTab = 'chapters' | 'story' | 'cast' | 'threads' | 'lore';
+type LeftTab = 'chapters' | 'story' | 'cast' | 'threads' | 'lore' | 'research';
 
 const LEFT_TABS: Array<{ id: LeftTab; label: string; short: string; icon: typeof BookOpen }> = [
   { id: 'chapters', label: 'Chapters', short: 'Chapters', icon: BookOpen },
@@ -42,6 +44,7 @@ const LEFT_TABS: Array<{ id: LeftTab; label: string; short: string; icon: typeof
   { id: 'cast', label: 'Character Roster', short: 'Cast', icon: Users },
   { id: 'threads', label: 'Plot Threads', short: 'Threads', icon: GitBranch },
   { id: 'lore', label: 'Lore Wiki', short: 'Lore', icon: Library },
+  { id: 'research', label: 'Web Research', short: 'Research', icon: Globe },
 ];
 
 const LORE_LABEL: Record<LoreCategory, string> = {
@@ -148,6 +151,7 @@ export function LeftSidebar({
     cast: String(overview.characters.length),
     threads: String(overview.plotThreads.length),
     lore: String(overview.loreEntries.length),
+    research: null,
   };
 
   return (
@@ -289,6 +293,16 @@ export function LeftSidebar({
             onAdd={onAddLore}
             onEdit={onEditLore}
             onAskDelete={onAskDeleteLore}
+          />
+        ) : null}
+
+        {tab === 'research' ? (
+          <ResearchTab
+            projectId={projectId}
+            lore={overview.loreEntries}
+            locked={jobActive || !canEdit}
+            onRefreshOverview={onRefreshOverview}
+            pushToast={pushToast}
           />
         ) : null}
       </div>
@@ -671,6 +685,172 @@ function LoreTab({
           })}
         </>
       )}
+    </div>
+  );
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url;
+  }
+}
+
+interface ResearchResultItem {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+function ResearchTab({
+  projectId,
+  lore,
+  locked,
+  onRefreshOverview,
+  pushToast,
+}: {
+  projectId: string;
+  lore: LoreEntry[];
+  locked: boolean;
+  onRefreshOverview: () => Promise<ProjectOverview | null>;
+  pushToast: (message: string, tone?: ToastTone) => void;
+}) {
+  const [query, setQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [searched, setSearched] = useState(false);
+  const [provider, setProvider] = useState('');
+  const [results, setResults] = useState<ResearchResultItem[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [adding, setAdding] = useState<string | null>(null);
+  const [added, setAdded] = useState<Record<string, boolean>>({});
+
+  const runSearch = async (event: FormEvent) => {
+    event.preventDefault();
+    const q = query.trim();
+    if (q.length < 2 || searching) {
+      if (q.length < 2) setError('Type at least 2 characters to search.');
+      return;
+    }
+    setSearching(true);
+    setError(null);
+    setSearched(false);
+    try {
+      const data = await apiFetch<{ provider: string; results: ResearchResultItem[] }>(
+        `/api/research?q=${encodeURIComponent(q)}&limit=6`,
+      );
+      setResults(data.results);
+      setProvider(data.provider);
+      setSearched(true);
+    } catch (err) {
+      setResults([]);
+      setProvider('');
+      setSearched(true);
+      setError(errorMessage(err));
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const addToLore = async (item: ResearchResultItem) => {
+    if (locked || adding) return;
+    setAdding(item.url);
+    try {
+      await apiFetch(`/api/projects/${projectId}/lore`, {
+        method: 'POST',
+        body: JSON.stringify({
+          category: 'fact',
+          title: item.title.slice(0, 240),
+          details: `${item.snippet || item.title}\n\nSource: ${item.url}`.slice(0, 4000),
+        }),
+      });
+      setAdded((prev) => ({ ...prev, [item.url]: true }));
+      await onRefreshOverview();
+      pushToast('Research added to Lore. Future chapters can use it.', 'success');
+    } catch (err) {
+      pushToast(errorMessage(err), 'error');
+    } finally {
+      setAdding(null);
+    }
+  };
+
+  return (
+    <div className="research-tab">
+      <div className="side-section-intro">
+        <span className="eyebrow">Web research</span>
+        <p>Search the internet for facts, places, and background. Add useful results to Lore so chapter context can use them.</p>
+      </div>
+
+      <form className="research-form" onSubmit={(event) => void runSearch(event)}>
+        <input
+          className="input input-sm"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Search the web…"
+          aria-label="Search the web"
+          disabled={searching}
+        />
+        <button
+          type="submit"
+          className="btn btn-secondary btn-sm"
+          disabled={searching || query.trim().length < 2}
+        >
+          {searching ? <Spinner size={14} /> : <Search size={14} aria-hidden />} Search
+        </button>
+      </form>
+
+      {error ? (
+        <div className="alert alert-error alert-compact" role="alert">
+          <AlertTriangle size={14} aria-hidden />
+          <span>{error}</span>
+        </div>
+      ) : null}
+
+      {locked ? (
+        <p className="hint research-hint">Pause or stop the active job to add research to Lore.</p>
+      ) : null}
+
+      {searched && !searching && !error && results.length === 0 ? (
+        <div className="empty-inline">No results found. Try a different query.</div>
+      ) : null}
+
+      {results.length > 0 ? (
+        <div className="research-results">
+          <div className="research-provider-note">
+            {results.length} {results.length === 1 ? 'result' : 'results'} from {provider}
+          </div>
+          {results.map((item) => {
+            const isAdded = Boolean(added[item.url]) || lore.some((entry) => entry.details.includes(item.url));
+            return (
+              <article key={item.url} className="research-result">
+                <a href={item.url} target="_blank" rel="noreferrer" className="research-result-title">
+                  <span>{item.title}</span>
+                  <ExternalLink size={12} aria-hidden />
+                </a>
+                {item.snippet ? <p>{item.snippet}</p> : null}
+                <div className="research-result-foot">
+                  <span className="research-source">{hostOf(item.url)}</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void addToLore(item)}
+                    disabled={locked || isAdded || adding === item.url}
+                  >
+                    {adding === item.url ? (
+                      <Spinner size={13} />
+                    ) : isAdded ? (
+                      <CheckCircle2 size={13} aria-hidden />
+                    ) : (
+                      <Plus size={13} aria-hidden />
+                    )}
+                    {isAdded ? 'In Lore' : 'Add to Lore'}
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      ) : null}
     </div>
   );
 }
