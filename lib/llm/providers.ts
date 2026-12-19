@@ -220,28 +220,77 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (key) headers.Authorization = `Bearer ${key}`;
 
-  const maxBudget = Math.min(MAX_OUTPUT_TOKENS, Math.max(outputBudget(request.config), request.maxTokens));
+  // Leave room for the prompt inside the model's context window, and never go
+  // below what the caller asked for.
+  const messages = [...request.messages];
+  const estimatedInput = estimateTokens(messagesToText(request.messages));
+  const budgetCap = Math.max(request.maxTokens, outputBudget(request.config) - estimatedInput);
+  let maxBudget = Math.min(MAX_OUTPUT_TOKENS, budgetCap);
   let maxTokens = request.maxTokens;
+  // Last budget the provider accepted over HTTP, used to bisect when a larger
+  // request is rejected (usually because prompt + output no longer fit).
+  let acceptedBudget = request.maxTokens;
+  let budgetRejections = 0;
+  let reasoningRetries = 0;
+  let reasoningExhausted = false;
+  // Some reasoning models emit a tool call even when no tools were defined, and
+  // gateways reject that response. Ask the model not to call tools on the retry.
+  let toolChoiceNone = false;
   let totalInput = 0;
   let totalOutput = 0;
 
   // Reasoning models can spend the whole output budget on hidden reasoning and return no text.
-  // When that happens, retry with a larger output budget (up to the configured maximum).
+  // Grow the budget gradually, nudge the model to answer, and step back if the provider
+  // rejects the larger request. Two reasoning retries is the most we will burn.
+  const growBudget = (reason: string): boolean => {
+    if (maxTokens >= maxBudget) {
+      if (reason.includes('reasoning')) reasoningExhausted = true;
+      return false;
+    }
+    const next = Math.min(maxBudget, Math.max(maxTokens * 2, maxTokens + 2048));
+    if (reason.includes('reasoning')) {
+      if (reasoningRetries >= 2) {
+        reasoningExhausted = true;
+        return false;
+      }
+      reasoningRetries += 1;
+      messages.push({
+        role: 'user',
+        content:
+          'Your previous attempt used the entire output budget on reasoning. Stop analyzing and produce the final answer now, without further reasoning.',
+      });
+    }
+    console.warn(`[llm] ${providerLabel} returned ${reason} at max_tokens=${maxTokens}; retrying with max_tokens=${next}.`);
+    acceptedBudget = maxTokens;
+    maxTokens = next;
+    return true;
+  };
+  const shrinkBudget = (status: number): boolean => {
+    if (status !== 400 && status !== 413) return false;
+    if (budgetRejections >= 2) return false;
+    const fallback = Math.floor((acceptedBudget + maxTokens) / 2);
+    if (fallback <= acceptedBudget) return false;
+    budgetRejections += 1;
+    console.warn(`[llm] ${providerLabel} rejected max_tokens=${maxTokens} (${status}); retrying with max_tokens=${fallback}.`);
+    maxBudget = fallback;
+    maxTokens = fallback;
+    return true;
+  };
+  const reasoningError = () =>
+    new LLMError(
+      `${providerLabel} used its entire output budget on reasoning without returning text. Increase the model's context/output limit in Settings or choose a different model.`,
+      { code: 'reasoning_exhausted', retryable: false },
+    );
+
   for (let attempt = 0; attempt < 8; attempt++) {
     const requestBody = JSON.stringify({
       model: request.model,
-      messages: request.messages,
+      messages,
       temperature: request.temperature,
       max_tokens: maxTokens,
       stream: wantsStream,
+      ...(toolChoiceNone ? { tool_choice: 'none' } : {}),
     });
-    const estimatedInput = estimateTokens(messagesToText(request.messages));
-    const growBudget = (reason: string) => {
-      if (maxTokens >= maxBudget) return false;
-      console.warn(`[llm] ${providerLabel} returned ${reason} at max_tokens=${maxTokens}; retrying with max_tokens=${maxBudget}.`);
-      maxTokens = maxBudget;
-      return true;
-    };
 
     if (!wantsStream) {
       let raw: RawResponse;
@@ -255,11 +304,18 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
         });
       }
       if (raw.status < 200 || raw.status >= 300) {
+        if (shrinkBudget(raw.status)) continue;
+        if (raw.status === 400 && !toolChoiceNone && /tool ?call|function tools/i.test(raw.text)) {
+          toolChoiceNone = true;
+          console.warn(`[llm] ${providerLabel} rejected a tool call emitted without tools; retrying with tool_choice=none.`);
+          continue;
+        }
         throw await readResponseError(
           providerLabel,
           new Response(raw.text, { status: raw.status, statusText: raw.statusText }),
         );
       }
+      acceptedBudget = maxTokens;
       let json: any;
       try {
         json = JSON.parse(raw.text);
@@ -281,6 +337,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
         if (growBudget(!text ? (reasoning ? `reasoning-only output (${usageDetail})` : `an empty response (${usageDetail})`) : `truncated output (${usageDetail})`)) continue;
       }
       if (!text) {
+        if (reasoningExhausted) throw reasoningError();
         throw new LLMError(`${providerLabel} returned an empty response. Try again or choose another model.`, {
           code: 'provider_error',
           retryable: true,
@@ -304,7 +361,30 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
         retryable: true,
       });
     }
-    if (!response.ok) throw await readResponseError(providerLabel, response);
+    if (!response.ok) {
+      if (shrinkBudget(response.status)) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // The rejected response body is disposable.
+        }
+        continue;
+      }
+      if (response.status === 400 && !toolChoiceNone) {
+        const text = await response.text().catch(() => '');
+        if (/tool ?call|function tools/i.test(text)) {
+          toolChoiceNone = true;
+          console.warn(`[llm] ${providerLabel} rejected a tool call emitted without tools; retrying with tool_choice=none.`);
+          continue;
+        }
+        throw await readResponseError(
+          providerLabel,
+          new Response(text, { status: 400, statusText: response.statusText }),
+        );
+      }
+      throw await readResponseError(providerLabel, response);
+    }
+    acceptedBudget = maxTokens;
 
     let full = '';
     let inputTokens = 0;
@@ -341,6 +421,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
     totalOutput += outputTokens || estimateTokens(full);
     if (!full.trim()) {
       if (!emitted && (finishReason === 'length' || sawReasoning) && growBudget(sawReasoning ? 'reasoning-only output' : 'an empty stream')) continue;
+      if (reasoningExhausted) throw reasoningError();
       throw new LLMError(`${providerLabel} returned an empty stream.`, { code: 'provider_error', retryable: true });
     }
     return {
@@ -350,6 +431,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
     };
   }
 
+  if (reasoningExhausted) throw reasoningError();
   throw new LLMError(`${providerLabel} returned an empty response after retrying with a larger output limit.`, {
     code: 'provider_error',
     retryable: true,

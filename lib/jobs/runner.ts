@@ -24,6 +24,7 @@ import { runChapterPipeline } from '@/lib/pipeline/write';
 import { ensurePreviousWorkReady } from '@/lib/pipeline/preflight';
 import { allChaptersCompleted, replayMemoryRange, restoreMemoryState } from '@/lib/pipeline/memory';
 import { approveBlueprint, generateBlueprint } from '@/lib/pipeline/blueprint';
+import { LLMError } from '@/lib/llm';
 import type { Job } from '@/lib/types';
 
 const WORKER_TICK_MS = 5_000;
@@ -332,8 +333,22 @@ export class JobRunner {
       }
       const message = errorMessage(error).slice(0, 2000);
       console.error(`[jobs] ${job.type} job ${job.id} failed:`, error);
-      updateJob(job.id, { status: 'failed', error: message, finishedAt: nowIso(), phase: 'failed' });
-      appendJobEvent(job.id, job.projectId, 'failed', `Task failed: ${message}`);
+      // Do not let the supervisor revive jobs that failed for a reason retrying
+      // cannot fix (missing key, rejected model, reasoning-only output).
+      const nonRetryable = error instanceof LLMError && !error.retryable;
+      updateJob(job.id, {
+        status: 'failed',
+        error: message,
+        finishedAt: nowIso(),
+        phase: 'failed',
+        ...(nonRetryable ? { autoResume: false } : {}),
+      });
+      appendJobEvent(
+        job.id,
+        job.projectId,
+        'failed',
+        `Task failed: ${message}${nonRetryable ? ' It will not be retried automatically; fix the model settings and restart it.' : ''}`,
+      );
       if (job.type === 'auto_write') {
         // Keep the project resumable, and never mark a completed novel as paused.
         if (allChaptersCompleted(job.projectId)) setProjectStatus(job.projectId, 'completed');
@@ -538,6 +553,9 @@ export class JobRunner {
         return;
       } catch (error) {
         if ((error as Error)?.name === 'AbortError' || signal.aborted) throw error;
+        // A configuration/model error (for example a model that only reasons)
+        // will not fix itself on retry; fail fast instead of burning more tokens.
+        if (error instanceof LLMError && !error.retryable) throw error;
         lastError = error;
         const jobNow = getJob(jobId);
         console.error(`[jobs] blueprint job ${jobId} attempt ${attempt}/${maxAttempts} failed:`, error);
@@ -581,6 +599,9 @@ export class JobRunner {
         return;
       } catch (error) {
         if ((error as Error)?.name === 'AbortError' || signal.aborted) throw error;
+        // Non-retryable LLM errors (bad model config, reasoning-only output)
+        // repeat on every attempt; let the job fail and report the reason.
+        if (error instanceof LLMError && !error.retryable) throw error;
         lastError = error;
         const jobNow = getJob(jobId);
         console.error(
