@@ -167,50 +167,82 @@ export function retireAutoResumeJobs(projectId: string): void {
     .run(projectId);
 }
 
-export function updateJob(
-  id: string,
-  patch: Partial<{
-    status: JobStatus;
-    currentChapter: number | null;
-    totalChapters: number | null;
-    progress: number;
-    error: string | null;
-    finishedAt: string | null;
-    autoResume: boolean;
-    autoRetries: number;
-    phase: string | null;
-    heartbeatAt: string | null;
-    workerId: string | null;
-  }>,
-): Job | null {
-  const db = getDb();
-  const map: Record<string, string> = {
-    status: 'status',
-    currentChapter: 'current_chapter',
-    totalChapters: 'total_chapters',
-    progress: 'progress',
-    error: 'error',
-    finishedAt: 'finished_at',
-    autoResume: 'auto_resume',
-    autoRetries: 'auto_retries',
-    phase: 'phase',
-    heartbeatAt: 'heartbeat_at',
-    workerId: 'worker_id',
-  };
+export type JobPatch = Partial<{
+  status: JobStatus;
+  currentChapter: number | null;
+  totalChapters: number | null;
+  progress: number;
+  error: string | null;
+  finishedAt: string | null;
+  autoResume: boolean;
+  autoRetries: number;
+  phase: string | null;
+  heartbeatAt: string | null;
+  workerId: string | null;
+}>;
+
+const JOB_PATCH_COLUMNS: Record<keyof JobPatch, string> = {
+  status: 'status',
+  currentChapter: 'current_chapter',
+  totalChapters: 'total_chapters',
+  progress: 'progress',
+  error: 'error',
+  finishedAt: 'finished_at',
+  autoResume: 'auto_resume',
+  autoRetries: 'auto_retries',
+  phase: 'phase',
+  heartbeatAt: 'heartbeat_at',
+  workerId: 'worker_id',
+};
+
+function buildJobPatch(patch: JobPatch): { sets: string[]; values: any[] } {
   const sets: string[] = [];
   const values: any[] = [];
-  for (const [key, column] of Object.entries(map)) {
-    if (key in patch && (patch as Record<string, unknown>)[key] !== undefined) {
-      sets.push(`${column} = ?`);
-      const raw = (patch as Record<string, unknown>)[key];
-      values.push(key === 'autoResume' ? (raw ? 1 : 0) : raw);
-    }
+  for (const [key, column] of Object.entries(JOB_PATCH_COLUMNS) as Array<[keyof JobPatch, string]>) {
+    if (!(key in patch) || patch[key] === undefined) continue;
+    sets.push(`${column} = ?`);
+    const raw = patch[key];
+    values.push(key === 'autoResume' ? (raw ? 1 : 0) : raw);
   }
+  return { sets, values };
+}
+
+export function updateJob(id: string, patch: JobPatch): Job | null {
+  const { sets, values } = buildJobPatch(patch);
   if (sets.length === 0) return getJob(id);
   sets.push('updated_at = ?', 'last_progress_at = ?');
   values.push(nowIso(), nowIso(), id);
-  db.prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ?`).run(...values);
+  getDb().prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE id = ?`).run(...values);
   return getJob(id);
+}
+
+/**
+ * Apply a patch only if the job is still in one of `from` (and optionally still
+ * auto-resumable). This is the compare-and-swap used by user controls and the
+ * supervisor so a stale read can never resurrect a stopped/completed job or
+ * clobber another worker's lease.
+ */
+export function transitionJob(
+  id: string,
+  from: JobStatus[],
+  patch: JobPatch,
+  options: { autoResume?: boolean } = {},
+): Job | null {
+  if (from.length === 0) return null;
+  const { sets, values } = buildJobPatch(patch);
+  if (sets.length === 0) return getJob(id);
+  const conditions = [`id = ?`, `status IN (${from.map(() => '?').join(', ')})`];
+  const conditionValues: any[] = [id, ...from];
+  if (options.autoResume !== undefined) {
+    conditions.push('auto_resume = ?');
+    conditionValues.push(options.autoResume ? 1 : 0);
+  }
+  sets.push('updated_at = ?', 'last_progress_at = ?');
+  values.push(nowIso(), nowIso(), ...conditionValues);
+  const result = getDb()
+    .prepare(`UPDATE jobs SET ${sets.join(', ')} WHERE ${conditions.join(' AND ')}`)
+    .run(...values);
+  return Number(result.changes) > 0 ? getJob(id) : null;
 }
 
 /** Lightweight liveness marker written while a job is actively executing. */
@@ -377,6 +409,37 @@ export function writeWorkerHeartbeat(input: WorkerHeartbeatInput): void {
   } catch (error) {
     console.error('[jobs] failed to write worker heartbeat:', error);
   }
+}
+
+/**
+ * A running job with a stale heartbeat and no live worker (for example a web-only
+ * deployment after the worker died) is set back to paused so it can be resumed.
+ * Called from read-only task routes; a no-op while any worker is online.
+ */
+export function demoteOrphanedRunningJobs(): number {
+  if (readWorkerHeartbeat().online) return 0;
+  const db = getDb();
+  const now = nowIso();
+  const staleBefore = new Date(Date.now() - WORKER_LEASE_MS).toISOString();
+  return transaction(db, () => {
+    const rows = db
+      .prepare(
+        `SELECT id, project_id FROM jobs
+         WHERE status = 'running'
+           AND ((heartbeat_at IS NOT NULL AND heartbeat_at < ?)
+             OR (heartbeat_at IS NULL AND created_at < ?))`,
+      )
+      .all(staleBefore, staleBefore) as unknown as Array<{ id: string; project_id: string }>;
+    for (const row of rows) {
+      db.prepare(`UPDATE jobs SET status = 'paused', updated_at = ?, last_progress_at = ? WHERE id = ? AND status = 'running'`).run(
+        now,
+        now,
+        row.id,
+      );
+      db.prepare(`UPDATE projects SET status = 'paused', updated_at = ? WHERE id = ? AND status = 'writing'`).run(now, row.project_id);
+    }
+    return rows.length;
+  });
 }
 
 export function readWorkerHeartbeat(): WorkerStatus {

@@ -114,8 +114,11 @@ function recoverInterruptedWork(db: DatabaseSync, projectId?: string): void {
                j.status = 'running'
                OR (j.status = 'paused' AND j.heartbeat_at IS NOT NULL AND j.heartbeat_at >= ?)
              )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM project_locks l WHERE l.project_id = projects.id AND l.heartbeat_at >= ?
          )`,
-    ).run(now, staleBefore);
+    ).run(now, staleBefore, staleBefore);
   }
 
   const rows = (
@@ -134,9 +137,13 @@ function recoverInterruptedWork(db: DatabaseSync, projectId?: string): void {
                  SELECT 1 FROM jobs j
                  WHERE j.project_id = c.project_id AND j.status IN ('running', 'paused')
                    AND j.heartbeat_at IS NOT NULL AND j.heartbeat_at >= ?
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM project_locks l
+                 WHERE l.project_id = c.project_id AND l.heartbeat_at >= ?
                )`,
           )
-          .all(staleBefore)
+          .all(staleBefore, staleBefore)
   ) as unknown as Array<{ id: string; project_id: string; chapter_number: number; content: string }>;
 
   for (const row of rows) {

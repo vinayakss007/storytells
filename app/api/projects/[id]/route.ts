@@ -4,6 +4,7 @@ import { deleteProject, getProject, updateProject } from '@/lib/db/projects';
 import { getProjectOverview } from '@/lib/db/overview';
 import { hasActiveJob } from '@/lib/db/jobs';
 import { getJobRunner } from '@/lib/jobs/runner';
+import { isProjectLocked } from '@/lib/jobs/project-lock';
 import type { ModelConfig } from '@/lib/types';
 
 export const runtime = 'nodejs';
@@ -29,7 +30,7 @@ export async function PATCH(request: Request, { params }: Params): Promise<Respo
     if (!project) throw new ApiError(404, 'Project not found.');
     const body = await readJson(request);
     const parsed = updateProjectSchema.parse(body);
-    const busy = hasActiveJob(id) || getJobRunner().isActive(id);
+    const busy = hasActiveJob(id) || getJobRunner().isActive(id) || isProjectLocked(id);
     if (busy && (parsed.modelConfig !== undefined || parsed.premise !== undefined)) {
       throw new ApiError(409, 'Pause or stop the active job before changing the premise or model settings.');
     }
@@ -50,8 +51,8 @@ export async function DELETE(_request: Request, { params }: Params): Promise<Res
     const { id } = await params;
     const project = getProject(id);
     if (!project) throw new ApiError(404, 'Project not found.');
-    if (hasActiveJob(id) || getJobRunner().isActive(id)) {
-      throw new ApiError(409, 'Pause or stop the active job and wait for it to finish before deleting this project.');
+    if (hasActiveJob(id) || getJobRunner().isActive(id) || isProjectLocked(id)) {
+      throw new ApiError(409, 'Pause or stop the active work and wait for it to finish before deleting this project.');
     }
     deleteProject(id);
     return jsonOk({ ok: true });

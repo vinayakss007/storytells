@@ -548,7 +548,7 @@ export default function WorkspacePage() {
     } catch (error) {
       cleanup();
       if (isAbortError(error)) {
-        pushToast('Writing cancelled. Partial prose was not saved.', 'info');
+        pushToast('Writing cancelled. Any partial draft is kept in the chapter history.', 'info');
         await new Promise((resolve) => window.setTimeout(resolve, 350));
         try {
           await refreshOverview();

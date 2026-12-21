@@ -4,6 +4,14 @@ import { getProject } from '@/lib/db/projects';
 import { getProjectOverview } from '@/lib/db/overview';
 import { hasActiveJob } from '@/lib/db/jobs';
 import { getJobRunner } from '@/lib/jobs/runner';
+import {
+  acquireProjectLock,
+  heartbeatProjectLock,
+  isProjectLocked,
+  newLockOwner,
+  releaseProjectLock,
+  PROJECT_LOCK_HEARTBEAT_MS,
+} from '@/lib/jobs/project-lock';
 import { generateBlueprint, updateBlueprintDraft } from '@/lib/pipeline/blueprint';
 import type { BlueprintPayload } from '@/lib/types';
 
@@ -12,7 +20,7 @@ export const dynamic = 'force-dynamic';
 
 type Params = { params: Promise<{ id: string }> };
 
-export async function POST(_request: Request, { params }: Params): Promise<Response> {
+export async function POST(request: Request, { params }: Params): Promise<Response> {
   try {
     const { id } = await params;
     const project = getProject(id);
@@ -20,8 +28,26 @@ export async function POST(_request: Request, { params }: Params): Promise<Respo
     if (hasActiveJob(id) || getJobRunner().isActive(id)) {
       throw new ApiError(409, 'Pause or stop the active job before regenerating the blueprint.');
     }
-    const overview = await generateBlueprint(id);
-    return jsonOk(overview);
+    const lockOwner = newLockOwner('blueprint');
+    if (!acquireProjectLock(id, lockOwner, 'blueprint')) {
+      throw new ApiError(409, 'Another write or background task is using this project. Wait for it to finish and try again.');
+    }
+    const runController = new AbortController();
+    const onRequestAbort = () => runController.abort();
+    if (request.signal.aborted) runController.abort();
+    else request.signal.addEventListener('abort', onRequestAbort, { once: true });
+    const lockTimer = setInterval(() => {
+      if (!heartbeatProjectLock(id, lockOwner)) runController.abort();
+    }, PROJECT_LOCK_HEARTBEAT_MS);
+    lockTimer.unref?.();
+    try {
+      const overview = await generateBlueprint(id, { signal: runController.signal });
+      return jsonOk(overview);
+    } finally {
+      clearInterval(lockTimer);
+      request.signal.removeEventListener('abort', onRequestAbort);
+      releaseProjectLock(id, lockOwner);
+    }
   } catch (error) {
     return handleRouteError(error);
   }
@@ -34,6 +60,9 @@ export async function PUT(request: Request, { params }: Params): Promise<Respons
     if (!project) throw new ApiError(404, 'Project not found.');
     if (hasActiveJob(id) || getJobRunner().isActive(id)) {
       throw new ApiError(409, 'Pause or stop the active job before editing the blueprint.');
+    }
+    if (isProjectLocked(id)) {
+      throw new ApiError(409, 'Another write is still in progress for this project. Wait for it to finish before editing the blueprint.');
     }
     const body = await readJson(request);
     const parsed = blueprintDraftSchema.parse(body);

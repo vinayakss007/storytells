@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { getDb, nowIso, recoverProjectInterruptedChapters } from '@/lib/db/index';
+import { getDb, nowIso, recoverProjectInterruptedChapters, WORKER_LEASE_MS } from '@/lib/db/index';
 import { getProject, setProjectStatus } from '@/lib/db/projects';
 import { getStoryBible } from '@/lib/db/story';
 import type { ProjectStatus } from '@/lib/types';
@@ -17,9 +17,16 @@ import {
   getNextRunningJob,
   heartbeatJob,
   pauseRunningJobsForWorker,
+  transitionJob,
   updateJob,
   writeWorkerHeartbeat,
 } from '@/lib/db/jobs';
+import {
+  acquireProjectLock,
+  heartbeatProjectLock,
+  ownsProjectLock,
+  releaseProjectLock,
+} from './project-lock';
 import { runChapterPipeline } from '@/lib/pipeline/write';
 import { ensurePreviousWorkReady } from '@/lib/pipeline/preflight';
 import { allChaptersCompleted, replayMemoryRange, restoreMemoryState } from '@/lib/pipeline/memory';
@@ -81,6 +88,8 @@ function waitForRetry(ms: number, signal: AbortSignal): Promise<void> {
 export class JobRunner {
   private activeProjects = new Set<string>();
   private controllers = new Map<string, AbortController>();
+  /** Jobs whose project lock was stolen; their run must exit without touching job state. */
+  private lostLocks = new Set<string>();
   private supervisorTimer: ReturnType<typeof setInterval> | null = null;
   private maintaining = false;
   private shuttingDown = false;
@@ -171,19 +180,18 @@ export class JobRunner {
       const db = getDb();
 
       const running = db
-        .prepare(`SELECT id, project_id, worker_id FROM jobs WHERE status = 'running'`)
-        .all() as unknown as Array<{ id: string; project_id: string; worker_id: string | null }>;
+        .prepare(`SELECT id, project_id, worker_id, heartbeat_at FROM jobs WHERE status = 'running'`)
+        .all() as unknown as Array<{ id: string; project_id: string; worker_id: string | null; heartbeat_at: string | null }>;
+      const leaseCutoff = new Date(Date.now() - WORKER_LEASE_MS).toISOString();
       for (const row of running) {
         if (this.activeProjects.has(row.project_id)) continue;
-        // Claiming is the cross-process lock: another live worker keeps its lease,
-        // while a stale lease from a crashed process can be taken over here.
-        if (!claimJob(row.id, this.workerId)) continue;
-        if (row.worker_id && row.worker_id !== this.workerId) {
-          // The previous worker vanished mid-chapter. Preserve any interrupted draft
-          // and reset the chapter before this worker resumes the job.
-          recoverProjectInterruptedChapters(row.project_id);
+        // Another live worker keeps its lease. Claiming happens in drain(), after
+        // the project lock is held, so an interrupted chapter is never reset
+        // while an interactive write is still running. Our own job is retried,
+        // for example when it was waiting for an interactive write to finish.
+        if (row.worker_id && row.worker_id !== this.workerId && row.heartbeat_at && row.heartbeat_at >= leaseCutoff) {
+          continue;
         }
-        appendJobEvent(row.id, row.project_id, 'recovered', 'Background supervisor re-attached a worker to this running task.');
         this.schedule(row.project_id);
       }
 
@@ -193,7 +201,14 @@ export class JobRunner {
       for (const row of paused) {
         if (this.activeProjects.has(row.project_id)) continue;
         // Nothing is executing a paused job, so drop any old lease and resume right away.
-        updateJob(row.id, { status: 'running', workerId: null, heartbeatAt: null });
+        // The conditional update cannot override a Pause/Stop that arrived meanwhile.
+        const resumed = transitionJob(
+          row.id,
+          ['paused'],
+          { status: 'running', workerId: null, heartbeatAt: null },
+          { autoResume: true },
+        );
+        if (!resumed) continue;
         appendJobEvent(row.id, row.project_id, 'auto_resumed', 'Resumed automatically by the background supervisor after a server restart.');
         this.schedule(row.project_id);
       }
@@ -210,13 +225,15 @@ export class JobRunner {
       for (const row of failed) {
         if (Number(row.auto_retries) >= MAX_AUTO_RETRIES) {
           // Give up automatic retries; leave the failed job for the user.
-          updateJob(row.id, { autoResume: false });
-          appendJobEvent(
-            row.id,
-            row.project_id,
-            'retry_exhausted',
-            `Automatic retry limit reached (${MAX_AUTO_RETRIES}). The task is waiting for a manual restart.`,
-          );
+          const retired = transitionJob(row.id, ['failed'], { autoResume: false }, { autoResume: true });
+          if (retired) {
+            appendJobEvent(
+              row.id,
+              row.project_id,
+              'retry_exhausted',
+              `Automatic retry limit reached (${MAX_AUTO_RETRIES}). The task is waiting for a manual restart.`,
+            );
+          }
           continue;
         }
         const active = db
@@ -224,16 +241,24 @@ export class JobRunner {
           .get(row.project_id);
         if (active) continue;
         const nextAttempt = Number(row.auto_retries) + 1;
-        updateJob(row.id, {
-          status: 'running',
-          autoRetries: nextAttempt,
-          error: null,
-          finishedAt: null,
-          phase: 'queued',
-          // The failed execution ended, so the old heartbeat is not a live lease.
-          workerId: null,
-          heartbeatAt: null,
-        });
+        // Conditional retry: two workers ticking together cannot both revive the job,
+        // and a Stop that arrived meanwhile wins.
+        const retried = transitionJob(
+          row.id,
+          ['failed'],
+          {
+            status: 'running',
+            autoRetries: nextAttempt,
+            error: null,
+            finishedAt: null,
+            phase: 'queued',
+            // The failed execution ended, so the old heartbeat is not a live lease.
+            workerId: null,
+            heartbeatAt: null,
+          },
+          { autoResume: true },
+        );
+        if (!retried) continue;
         appendJobEvent(
           row.id,
           row.project_id,
@@ -273,27 +298,39 @@ export class JobRunner {
         // project at once. If another live worker owns the lease, retry on a later tick.
         const previousWorker = job.workerId;
         if (!claimJob(job.id, this.workerId)) break;
-        if (previousWorker && previousWorker !== this.workerId) {
-          recoverProjectInterruptedChapters(projectId);
+        // The project lock also excludes interactive writes and blueprint generation.
+        // When another pipeline owns it, leave the job running and retry on the next tick.
+        const lockOwner = `job:${job.id}:${this.workerId}`;
+        if (!acquireProjectLock(projectId, lockOwner, 'job')) break;
+        try {
+          if (previousWorker && previousWorker !== this.workerId) {
+            // The previous worker vanished mid-chapter, and no interactive write holds
+            // the project now. Preserve the draft and reset the chapter before resuming.
+            recoverProjectInterruptedChapters(projectId);
+            appendJobEvent(job.id, projectId, 'recovered', 'Background supervisor re-attached a worker to this running task.');
+          }
+          await this.execute(job, lockOwner);
+        } finally {
+          releaseProjectLock(projectId, lockOwner);
         }
-        await this.execute(job);
       }
     } finally {
       this.activeProjects.delete(projectId);
-      // If a job was scheduled in the narrow window before deletion, pick it up.
-      // Claim first: a job owned by another live worker must wait for the next
-      // supervisor tick instead of spinning in a tight re-schedule loop.
-      if (!this.shuttingDown && this.enabled) {
-        const pending = getNextRunningJob(projectId);
-        if (pending && claimJob(pending.id, this.workerId)) {
-          setTimeout(() => this.schedule(projectId), 0);
-        }
-      }
+      // A job created in the narrow window before deletion is picked up by the
+      // supervisor tick, which also re-checks the cross-process lease.
     }
   }
 
-  private async execute(job: Job): Promise<void> {
-    const heartbeat = setInterval(() => heartbeatJob(job.id, this.workerId), 10_000);
+  private async execute(job: Job, lockOwner: string): Promise<void> {
+    const heartbeat = setInterval(() => {
+      heartbeatJob(job.id, this.workerId);
+      if (!heartbeatProjectLock(job.projectId, lockOwner)) {
+        // Another process took over after this worker stalled. Abort and leave the
+        // job state to the new owner instead of marking it stopped/failed.
+        this.lostLocks.add(job.id);
+        this.abortJob(job.id);
+      }
+    }, 10_000);
     heartbeat.unref?.();
     heartbeatJob(job.id, this.workerId);
     updateJob(job.id, { workerId: this.workerId, heartbeatAt: nowIso() });
@@ -305,11 +342,15 @@ export class JobRunner {
     );
     try {
       if (job.type === 'auto_write') {
-        await this.executeAutoWrite(job);
+        await this.executeAutoWrite(job, lockOwner);
       } else {
-        await this.executeResync(job);
+        await this.executeResync(job, lockOwner);
       }
     } catch (error) {
+      if (this.lostLocks.has(job.id)) {
+        console.warn(`[jobs] worker lost the project lock for job ${job.id}; another worker owns it now.`);
+        return;
+      }
       const latest = getJob(job.id);
       if (latest?.status === 'paused') {
         // Graceful shutdown or Pause interrupted this step; leave it resumable.
@@ -323,7 +364,7 @@ export class JobRunner {
       if (wasStopped) {
         // Stop was requested. The pipeline has already restored a consistent chapter state.
         if (latest && latest.status !== 'stopped' && latest.status !== 'failed' && latest.status !== 'completed') {
-          updateJob(job.id, { status: 'stopped', autoResume: false, finishedAt: nowIso(), phase: 'stopped' });
+          transitionJob(job.id, ['running'], { status: 'stopped', autoResume: false, finishedAt: nowIso(), phase: 'stopped' });
         }
         if (job.type === 'auto_write') {
           if (allChaptersCompleted(job.projectId)) setProjectStatus(job.projectId, 'completed');
@@ -331,18 +372,23 @@ export class JobRunner {
         }
         return;
       }
+      if (!latest || latest.status !== 'running') {
+        // The job was completed, stopped, or taken over while this run unwound.
+        return;
+      }
       const message = errorMessage(error).slice(0, 2000);
       console.error(`[jobs] ${job.type} job ${job.id} failed:`, error);
       // Do not let the supervisor revive jobs that failed for a reason retrying
       // cannot fix (missing key, rejected model, reasoning-only output).
       const nonRetryable = error instanceof LLMError && !error.retryable;
-      updateJob(job.id, {
+      const failed = transitionJob(job.id, ['running'], {
         status: 'failed',
         error: message,
         finishedAt: nowIso(),
         phase: 'failed',
         ...(nonRetryable ? { autoResume: false } : {}),
       });
+      if (!failed) return;
       appendJobEvent(
         job.id,
         job.projectId,
@@ -356,6 +402,7 @@ export class JobRunner {
       }
     } finally {
       clearInterval(heartbeat);
+      this.lostLocks.delete(job.id);
     }
   }
 
@@ -393,11 +440,13 @@ export class JobRunner {
     setProjectStatus(job.projectId, 'completed');
   }
 
-  private async executeAutoWrite(job: Job): Promise<void> {
+  private async executeAutoWrite(job: Job, lockOwner: string): Promise<void> {
     const projectId = job.projectId;
     const project = getProject(projectId);
     if (!project) throw new Error('Project not found.');
     if (getJob(job.id)?.status !== 'running') return;
+    // Fencing: another process may have taken over after this worker stalled.
+    if (!ownsProjectLock(projectId, lockOwner)) return;
 
     setProjectStatus(projectId, 'writing');
     const controller = new AbortController();
@@ -439,6 +488,7 @@ export class JobRunner {
 
       // eslint-disable-next-line no-constant-condition
       while (true) {
+        if (!ownsProjectLock(projectId, lockOwner)) return;
         const currentJob = getJob(job.id);
         if (!currentJob || currentJob.status !== 'running') {
           // A pause or stop was requested. If the last chapter finished in the meantime, close the job.
@@ -622,11 +672,13 @@ export class JobRunner {
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
   }
 
-  private async executeResync(job: Job): Promise<void> {
+  private async executeResync(job: Job, lockOwner: string): Promise<void> {
     const projectId = job.projectId;
     const project = getProject(projectId);
     if (!project) throw new Error('Project not found.');
     if (getJob(job.id)?.status !== 'running') return;
+    // Fencing: another process may have taken over after this worker stalled.
+    if (!ownsProjectLock(projectId, lockOwner)) return;
 
     const firstStale = getFirstStaleChapter(projectId);
     if (!firstStale) {
@@ -684,7 +736,7 @@ export class JobRunner {
         signal: controller.signal,
         shouldContinue: () => {
           const latest = getJob(job.id);
-          return Boolean(latest && latest.status === 'running');
+          return Boolean(latest && latest.status === 'running') && ownsProjectLock(projectId, lockOwner);
         },
         onChapterDone: async (chapterNumber, done, total) => {
           updateJob(job.id, {
@@ -712,6 +764,7 @@ export class JobRunner {
       // Pause/stop was requested between chapters. Leave the job status as requested.
       return;
     }
+    if (!ownsProjectLock(projectId, lockOwner)) return;
 
     const remaining = listChapters(projectId).filter((c) => c.status === 'completed' && c.memoryStale);
     if (remaining.length > 0) {

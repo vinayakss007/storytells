@@ -12,12 +12,13 @@ import {
   getJob,
   hasActiveJob,
   retireAutoResumeJobs,
-  updateJob,
+  transitionJob,
 } from '@/lib/db/jobs';
 import { getStoryBible } from '@/lib/db/story';
 import { nowIso } from '@/lib/db/index';
 import { ApiError } from '@/lib/api/helpers';
 import { getJobRunner, scheduleProjectJobs } from './runner';
+import { isProjectLocked } from './project-lock';
 import { allChaptersCompleted } from '@/lib/pipeline/memory';
 import type { Job, JobSource } from '@/lib/types';
 
@@ -52,6 +53,12 @@ function assertNoActiveWork(projectId: string): void {
     throw new ApiError(
       409,
       'A job is already active or still finishing. Pause or stop it, wait a moment, then try again.',
+    );
+  }
+  if (isProjectLocked(projectId)) {
+    throw new ApiError(
+      409,
+      'A chapter write or blueprint generation is still in progress. Wait for it to finish, then try again.',
     );
   }
 }
@@ -168,9 +175,10 @@ export function controlJob(
   if (!active) throw new ApiError(409, `There is no active job to ${action}.`);
 
   if (action === 'pause') {
-    if (active.status === 'running') {
-      // A user pause turns autopilot off so the supervisor does not resume it.
-      updateJob(active.id, { status: 'paused', autoResume: false, phase: 'paused' });
+    // A user pause turns autopilot off so the supervisor does not resume it.
+    // The conditional update cannot resurrect a job that just finished.
+    const updated = transitionJob(active.id, ['running'], { status: 'paused', autoResume: false, phase: 'paused' });
+    if (updated) {
       appendJobEvent(active.id, projectId, 'paused', `Paused by ${actor.displayName}.`);
       if (active.type === 'auto_write' && !allChaptersCompleted(projectId)) {
         setProjectStatus(projectId, 'paused');
@@ -180,8 +188,13 @@ export function controlJob(
   }
 
   if (action === 'resume') {
-    if (active.status === 'paused') {
-      updateJob(active.id, { status: 'running', autoResume: true, autoRetries: 0, phase: 'queued' });
+    const updated = transitionJob(active.id, ['paused'], {
+      status: 'running',
+      autoResume: true,
+      autoRetries: 0,
+      phase: 'queued',
+    });
+    if (updated) {
       appendJobEvent(active.id, projectId, 'resumed', `Resumed by ${actor.displayName}.`);
       if (active.type === 'auto_write') setProjectStatus(projectId, 'writing');
       scheduleProjectJobs(projectId);
@@ -190,8 +203,13 @@ export function controlJob(
   }
 
   // stop
-  if (active.status === 'running' || active.status === 'paused') {
-    updateJob(active.id, { status: 'stopped', autoResume: false, finishedAt: nowIso(), phase: 'stopped' });
+  const stopped = transitionJob(active.id, ['running', 'paused'], {
+    status: 'stopped',
+    autoResume: false,
+    finishedAt: nowIso(),
+    phase: 'stopped',
+  });
+  if (stopped) {
     appendJobEvent(active.id, projectId, 'stopped', `Stopped by ${actor.displayName}.`);
     // Abort an in-flight model call so the runner releases the project quickly.
     getJobRunner().abortJob(active.id);

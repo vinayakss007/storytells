@@ -1,7 +1,7 @@
 import { ApiError, handleRouteError, jsonOk, readJson } from '@/lib/api/helpers';
 import { requireProject } from '@/lib/api/guards';
 import { jobActionSchema } from '@/lib/api/validation';
-import { getActiveJob, getLatestJob, getProjectUsage } from '@/lib/db/jobs';
+import { demoteOrphanedRunningJobs, getActiveJob, getLatestJob, getProjectUsage } from '@/lib/db/jobs';
 import { getJobRunner } from '@/lib/jobs/runner';
 import { controlJob } from '@/lib/jobs/service';
 import { getCurrentActor } from '@/lib/auth';
@@ -15,6 +15,8 @@ export async function GET(_request: Request, { params }: Params): Promise<Respon
   try {
     const { id } = await params;
     requireProject(id);
+    // With no live worker, running jobs are orphans: show them as paused/resumable.
+    demoteOrphanedRunningJobs();
     const activeJob = getActiveJob(id);
     const latestJob = activeJob ?? getLatestJob(id);
     return jsonOk({

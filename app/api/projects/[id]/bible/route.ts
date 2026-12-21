@@ -4,6 +4,7 @@ import { getProject, touchProject } from '@/lib/db/projects';
 import { getStoryBible, saveStoryBible } from '@/lib/db/story';
 import { hasActiveJob } from '@/lib/db/jobs';
 import { getJobRunner } from '@/lib/jobs/runner';
+import { isProjectLocked } from '@/lib/jobs/project-lock';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -15,8 +16,8 @@ export async function PUT(request: Request, { params }: Params): Promise<Respons
     const { id } = await params;
     const project = getProject(id);
     if (!project) throw new ApiError(404, 'Project not found.');
-    if (hasActiveJob(id) || getJobRunner().isActive(id)) {
-      throw new ApiError(409, 'Pause or stop the active job before editing the Story Bible.');
+    if (hasActiveJob(id) || getJobRunner().isActive(id) || isProjectLocked(id)) {
+      throw new ApiError(409, 'Pause or stop the active work before editing the Story Bible.');
     }
     const body = await readJson(request);
     const parsed = storyBibleUpdateSchema.parse(body);

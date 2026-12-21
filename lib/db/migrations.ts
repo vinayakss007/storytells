@@ -240,4 +240,18 @@ CREATE INDEX idx_job_events_job ON job_events(job_id, created_at);
 CREATE INDEX idx_job_events_project ON job_events(project_id, created_at);
 `,
   },
+  {
+    version: 6,
+    name: 'project_pipeline_locks',
+    sql: `
+-- One writer per project across web, worker, and interactive writes.
+CREATE TABLE project_locks (
+  project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+  owner_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  acquired_at TEXT NOT NULL
+);
+`,
+  },
 ];

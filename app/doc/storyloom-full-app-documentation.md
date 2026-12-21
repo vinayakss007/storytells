@@ -46,7 +46,7 @@ The app works with OpenAI, Anthropic, Google Gemini, DeepSeek, Mistral, Groq, xA
 | Editor | CodeMirror 6 (`@codemirror/*`, MIT) |
 | Review tools | Built in (`lib/review.ts`), runs offline in the browser |
 
-**Requirements:** Node.js **22.5 or newer** (for `node:sqlite`) and npm. Tested on Node 24.
+**Requirements:** Node.js **22.13 or newer** (for `node:sqlite` without flags) and npm. Tested on Node 24.
 
 ---
 
@@ -146,6 +146,8 @@ Other variables:
 | `DEFAULT_PROVIDER` | Saved live provider in Settings, otherwise `demo` | Provider pre-selected for new projects. When unset, Storyloom picks the live provider saved in Settings (for example the custom FreeAI endpoint), or `demo` if none is saved. An explicit value falls back to `demo` if that provider has no key. |
 | `SEARCH_PROVIDER` | `wikipedia` | Search provider when none is chosen in Settings. |
 | `AUTO_RESEARCH` | `on` | Automatic web research before the blueprint and each chapter. Set `0` to disable. |
+| `COOKIE_SECURE` | unset | Set to `true` when serving over HTTPS so the session cookie uses the Secure flag. |
+| `STORYLOOM_INLINE_WORKER` | `1` | Set to `0` on the web server when a dedicated `npm run worker` process runs jobs. |
 | `DATABASE_PATH` | `./data/storyloom.db` | SQLite database file. Relative paths resolve from the project root. |
 
 Model names for the blueprint, writing, auditing, memory, and inline-edit stages can be set per project in the wizard. The wizard also sets the model's **Context window** and **Max output tokens**. **Detect** reads context lengths from an OpenAI-compatible provider's `/models` endpoint when the provider reports them. Blueprint and memory temperatures are fixed at 0.3 and 0.2. Writing temperature is configurable in the 0.75–0.85 range (default 0.8). Audit temperature is 0.2.
@@ -260,6 +262,7 @@ SQLite foreign keys are enabled and use `ON DELETE CASCADE` from projects.
   - Explicit user Pause and Stop set `auto_resume = 0`, so the supervisor never overrides them. Starting a new job retires old failed or stopped jobs so they cannot wake up later.
   - Worker liveness (`workerId`, PID, heartbeat) is persisted in `app_settings` and shown on `/tasks`.
 - **Job ownership lease** — a worker claims a job with a conditional SQL update and renews `heartbeat_at` while it works. Another process can take over only after the heartbeat is 45 seconds stale, so two servers can never write the same project at once.
+- **One writer per project** — background jobs, interactive chapter writes, and blueprint generation share a project lock with a 90-second lease. A second writer is rejected with `409` (a job waits for its next tick instead), and a crashed writer's lock is taken over after the lease expires.
 - **Graceful shutdown** — on `SIGTERM`/`SIGINT` the worker pauses its running jobs, clears its lease so a restarted worker resumes immediately, and aborts in-flight model calls. The pipeline rolls back the unfinished chapter as it unwinds.
 - **Crash-safe chapters** — a chapter caught mid-generation is saved as an **Interrupted draft** version before the live row is reset, so a crash during audit or memory extraction never loses the prose. SQLite runs with `synchronous = FULL`, so each committed chapter and memory snapshot survives a host crash.
 - Progress shows chapter counts, percent, input/output tokens, and estimated cost (by provider pricing in `lib/llm/pricing.ts`; Demo writer is $0).
@@ -395,7 +398,7 @@ SSE events on the write stream: `status`, `context`, `token`, `draft`, `audit`, 
 
 ## Data, backups, and reset
 
-- The SQLite file lives at `data/storyloom.db` by default. Copy that file to back up all projects and manuscripts.
+- The SQLite file lives at `data/storyloom.db` by default. Because SQLite runs in WAL mode, back up while the server is stopped (or copy `storyloom.db`, `storyloom.db-wal`, and `storyloom.db-shm` together); copying only `storyloom.db` while the app runs can miss the newest chapters. For a clean online backup, run `VACUUM INTO 'backup.db'` on the database.
 - To reset completely, stop the server and delete `data/storyloom.db*`. The schema is recreated on the next request.
 - API keys saved in Settings are stored in the local SQLite database (`app_settings` table). Environment variables also work as a fallback. Keys are never sent to the browser.
 

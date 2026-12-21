@@ -13,7 +13,21 @@ process.env.AUTO_RESEARCH = '1';
 import { getDb } from '@/lib/db/index';
 import { createProject, getProject, setProjectStatus } from '@/lib/db/projects';
 import { getChapterByNumber, insertChapter, listVersions, updateChapter } from '@/lib/db/chapters';
-import { claimJob, createJob, getJob, pauseRunningJobsForWorker, updateJob } from '@/lib/db/jobs';
+import {
+  claimJob,
+  createJob,
+  demoteOrphanedRunningJobs,
+  getJob,
+  pauseRunningJobsForWorker,
+  transitionJob,
+  updateJob,
+} from '@/lib/db/jobs';
+import {
+  acquireProjectLock,
+  heartbeatProjectLock,
+  isProjectLocked,
+  releaseProjectLock,
+} from '@/lib/jobs/project-lock';
 import { autoResearchEnabled, gatherChapterResearch, renderResearchNotes } from '@/lib/research/auto';
 import type { ChapterBeatSheet, ChapterContext, Project } from '@/lib/types';
 
@@ -134,6 +148,23 @@ test('restart leaves a live worker and its chapter alone', () => {
   assert.equal(getProject(project.id)?.status, 'writing');
 });
 
+test('restart does not reset a chapter owned by a live interactive write', () => {
+  resetData();
+  const project = makeProject();
+  const chapter = makeChapter(project.id);
+  updateChapter(chapter.id, { status: 'auditing', content: 'Interactive prose still being audited.', wordCount: 6 });
+  setProjectStatus(project.id, 'writing');
+  assert.equal(acquireProjectLock(project.id, 'interactive-test', 'write'), true);
+
+  simulateRestart();
+
+  const after = getChapterByNumber(project.id, 1);
+  assert.equal(after?.status, 'auditing', 'the interactive writer keeps its chapter');
+  assert.equal(after?.content, 'Interactive prose still being audited.');
+  assert.equal(getProject(project.id)?.status, 'writing');
+  releaseProjectLock(project.id, 'interactive-test');
+});
+
 test('graceful shutdown pauses only this worker’s jobs and clears its lease', () => {
   resetData();
   const first = makeProject();
@@ -149,6 +180,77 @@ test('graceful shutdown pauses only this worker’s jobs and clears its lease', 
   assert.equal(getJob(mine.id)?.status, 'paused');
   assert.equal(getJob(mine.id)?.heartbeatAt, null, 'the lease is released for a fast restart');
   assert.equal(getJob(other.id)?.status, 'running', 'another worker’s job is untouched');
+});
+
+test('project lock is exclusive and steals only expired leases', () => {
+  resetData();
+  const project = makeProject();
+
+  assert.equal(acquireProjectLock(project.id, 'owner-a', 'write'), true);
+  assert.equal(acquireProjectLock(project.id, 'owner-b', 'job'), false, 'a live owner keeps the lock');
+  assert.equal(isProjectLocked(project.id), true);
+  assert.equal(heartbeatProjectLock(project.id, 'owner-a'), true);
+  assert.equal(heartbeatProjectLock(project.id, 'owner-b'), false);
+
+  getDb()
+    .prepare('UPDATE project_locks SET heartbeat_at = ? WHERE project_id = ?')
+    .run(new Date(Date.now() - 10 * MINUTE).toISOString(), project.id);
+
+  assert.equal(acquireProjectLock(project.id, 'owner-b', 'job'), true, 'an expired lease can be taken over');
+  assert.equal(heartbeatProjectLock(project.id, 'owner-a'), false, 'the old owner is fenced out');
+  releaseProjectLock(project.id, 'owner-a');
+  assert.equal(isProjectLocked(project.id), true, 'the old owner cannot release the new lock');
+  releaseProjectLock(project.id, 'owner-b');
+  assert.equal(isProjectLocked(project.id), false);
+});
+
+test('conditional job transitions cannot resurrect a stopped job', () => {
+  resetData();
+  const project = makeProject();
+  const job = createJob({ projectId: project.id, type: 'auto_write', status: 'running' });
+
+  const stopped = transitionJob(job.id, ['running'], { status: 'stopped', autoResume: false });
+  assert.equal(stopped?.status, 'stopped');
+
+  const resurrected = transitionJob(job.id, ['running'], { status: 'paused', autoResume: false });
+  assert.equal(resurrected, null, 'a stale running read cannot overwrite the stopped state');
+  assert.equal(getJob(job.id)?.status, 'stopped');
+
+  // The supervisor only auto-resumes jobs that are still marked auto_resume = 1.
+  const paused = createJob({ projectId: project.id, type: 'auto_write', status: 'paused' });
+  updateJob(paused.id, { autoResume: false });
+  const autoResumed = transitionJob(
+    paused.id,
+    ['paused'],
+    { status: 'running' },
+    { autoResume: true },
+  );
+  assert.equal(autoResumed, null);
+  assert.equal(getJob(paused.id)?.status, 'paused');
+});
+
+test('orphaned running jobs are demoted only when no worker is online', () => {
+  resetData();
+  const project = makeProject();
+  setProjectStatus(project.id, 'writing');
+  const job = createJob({ projectId: project.id, type: 'auto_write', status: 'running' });
+  updateJob(job.id, { heartbeatAt: new Date(Date.now() - 10 * MINUTE).toISOString() });
+
+  const now = new Date().toISOString();
+  getDb()
+    .prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)')
+    .run(
+      'worker:heartbeat',
+      JSON.stringify({ workerId: 'w', pid: 1, startedAt: now, lastHeartbeatAt: now, activeProjects: 0 }),
+      now,
+    );
+  assert.equal(demoteOrphanedRunningJobs(), 0, 'a live worker keeps its job running');
+  assert.equal(getJob(job.id)?.status, 'running');
+
+  getDb().prepare('DELETE FROM app_settings WHERE key = ?').run('worker:heartbeat');
+  assert.equal(demoteOrphanedRunningJobs(), 1);
+  assert.equal(getJob(job.id)?.status, 'paused');
+  assert.equal(getProject(project.id)?.status, 'paused');
 });
 
 test('research helpers are opt-out and render prompt notes', async () => {
