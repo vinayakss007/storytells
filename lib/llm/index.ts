@@ -121,6 +121,7 @@ export async function callText(options: CallTextOptions): Promise<LLMResult> {
     temperature: options.temperature,
     maxTokens: options.maxTokens,
     stream: Boolean(options.stream && options.onToken),
+    stage,
     onToken: options.onToken,
     signal: options.signal,
   });
@@ -211,6 +212,7 @@ export async function callJSON<T>(options: CallJsonOptions<T>): Promise<CallJson
         temperature: options.temperature,
         maxTokens: options.maxTokens,
         stream: false,
+        stage,
         signal: options.signal,
       });
     } catch (error) {

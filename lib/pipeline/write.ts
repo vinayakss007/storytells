@@ -373,7 +373,9 @@ export async function runChapterPipeline(
     // Expand it automatically so one-prompt runs reach the target without user action.
     // The offline Demo writer is exempt because its prose is intentionally short.
     const targetWords = project.wordsPerChapter;
-    const expansionThreshold = Math.max(50, Math.round(targetWords * 0.05));
+    // Only pay for a full-chapter expansion pass when the draft is clearly short.
+    // A pass re-sends the whole chapter, so small shortfalls are not worth it.
+    const expansionThreshold = Math.max(50, Math.round(targetWords * 0.15));
     if (project.modelConfig.provider !== 'demo' && targetWords - currentWords >= expansionThreshold) {
       const onExpandUsage = (usage: LLMUsage) => {
         recordUsage({

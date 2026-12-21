@@ -2,7 +2,16 @@ import http from 'node:http';
 import https from 'node:https';
 import type { ModelConfig, ProviderId } from '@/lib/types';
 import { estimateTokens } from './pricing';
-import { getStoredLlmProvider, STORED_PROVIDER_IDS, type StoredLlmProviderSettings, type StoredProviderId } from '@/lib/db/settings';
+import {
+  getReasoningBudgetFloor,
+  getStoredLlmProvider,
+  saveReasoningBudgetFloor,
+  saveToolModeFloor,
+  hasToolModeFloor,
+  STORED_PROVIDER_IDS,
+  type StoredLlmProviderSettings,
+  type StoredProviderId,
+} from '@/lib/db/settings';
 import { PROVIDER_ENV, providerApiKey, providerBaseUrlOverride } from './settings';
 import { PROVIDERS } from './catalog';
 import { MAX_OUTPUT_TOKENS, outputBudget } from './limits';
@@ -19,6 +28,8 @@ export interface ProviderRequest {
   temperature: number;
   maxTokens: number;
   stream: boolean;
+  /** Pipeline stage, used to scope learned reasoning budgets. */
+  stage?: string;
   onToken?: (text: string) => void;
   signal?: AbortSignal;
 }
@@ -238,6 +249,8 @@ function messagesToText(messages: ProviderMessage[]): string {
 // so later calls start there instead of re-burning small budgets on every attempt.
 // A larger max_tokens cap costs nothing by itself - providers bill generated tokens only.
 const reasoningBudgetFloor = new Map<string, number>();
+// provider:model pairs that had to answer through a forced tool call.
+const toolModeFloor = new Set<string>();
 
 async function callOpenAICompatible(request: ProviderRequest, providerLabel: string): Promise<ProviderResponse> {
   const key = await requireApiKey(request.config);
@@ -254,8 +267,13 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
   const estimatedInput = estimateTokens(messagesToText(request.messages));
   const budgetCap = Math.max(request.maxTokens, outputBudget(request.config) - estimatedInput);
   let maxBudget = Math.min(MAX_OUTPUT_TOKENS, budgetCap);
-  const budgetKey = `${request.config.provider}:${request.model}`;
-  let maxTokens = Math.min(maxBudget, Math.max(request.maxTokens, reasoningBudgetFloor.get(budgetKey) ?? 0));
+  // Learn per stage: a budget that memory extraction needed says nothing about
+  // how much the audit or the prose writer needs, so sharing one floor across
+  // every stage would over-budget - and over-burn - the cheap ones.
+  const budgetKey = `${request.config.provider}:${request.model}:${request.stage ?? 'default'}`;
+  const learnedFloor = Math.max(reasoningBudgetFloor.get(budgetKey) ?? 0, getReasoningBudgetFloor(budgetKey));
+  if (learnedFloor > (reasoningBudgetFloor.get(budgetKey) ?? 0)) reasoningBudgetFloor.set(budgetKey, learnedFloor);
+  let maxTokens = Math.min(maxBudget, Math.max(request.maxTokens, learnedFloor));
   // Last budget the provider accepted over HTTP, used to bisect when a larger
   // request is rejected (usually because prompt + output no longer fit).
   let acceptedBudget = request.maxTokens;
@@ -264,10 +282,24 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
   let reasoningExhausted = false;
   // Some reasoning models answer with a tool call even when no tools were
   // defined, and gateways reject that. Retry with one forced answer tool and
-  // read the answer from its arguments.
-  let toolMode: 'plain' | 'forced' = 'plain';
+  // read the answer from its arguments. Once learned, start with it so the
+  // rejected plain request is not repeated on every call.
+  const toolKey = `${request.config.provider}:${request.model}`;
+  let toolMode: 'plain' | 'forced' = toolModeFloor.has(toolKey) || hasToolModeFloor(toolKey) ? 'forced' : 'plain';
+  const rememberToolMode = () => {
+    if (toolModeFloor.has(toolKey)) return;
+    toolModeFloor.add(toolKey);
+    saveToolModeFloor(toolKey);
+  };
   let totalInput = 0;
   let totalOutput = 0;
+  // Remember the budget that produced a real answer, in memory and across restarts.
+  const rememberBudget = () => {
+    if (maxTokens > (reasoningBudgetFloor.get(budgetKey) ?? 0)) {
+      reasoningBudgetFloor.set(budgetKey, maxTokens);
+      saveReasoningBudgetFloor(budgetKey, maxTokens);
+    }
+  };
 
   // Reasoning models can spend the whole output budget on hidden reasoning and return no text.
   // Grow the budget gradually, nudge the model to answer, and step back if the provider
@@ -351,6 +383,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
         if (shrinkBudget(raw.status)) continue;
         if (raw.status === 400 && toolMode === 'plain' && /tool ?call|function tools/i.test(raw.text)) {
           toolMode = 'forced';
+          rememberToolMode();
           console.warn(`[llm] ${providerLabel} rejected a tool call emitted without tools; retrying with a forced final_answer tool.`);
           continue;
         }
@@ -387,7 +420,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
           retryable: true,
         });
       }
-      if (maxTokens > (reasoningBudgetFloor.get(budgetKey) ?? 0)) reasoningBudgetFloor.set(budgetKey, maxTokens);
+      rememberBudget();
       return { text, inputTokens: totalInput, outputTokens: totalOutput };
     }
 
@@ -419,6 +452,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
         const text = await response.text().catch(() => '');
         if (/tool ?call|function tools/i.test(text)) {
           toolMode = 'forced';
+          rememberToolMode();
           // The provider only accepts tool calls on non-streaming requests.
           streamMode = false;
           console.warn(`[llm] ${providerLabel} rejected a tool call emitted without tools; retrying non-streamed with a forced final_answer tool.`);
@@ -471,7 +505,7 @@ async function callOpenAICompatible(request: ProviderRequest, providerLabel: str
       if (reasoningExhausted) throw reasoningError();
       throw new LLMError(`${providerLabel} returned an empty stream.`, { code: 'provider_error', retryable: true });
     }
-    if (maxTokens > (reasoningBudgetFloor.get(budgetKey) ?? 0)) reasoningBudgetFloor.set(budgetKey, maxTokens);
+    rememberBudget();
     return {
       text: full,
       inputTokens: totalInput,

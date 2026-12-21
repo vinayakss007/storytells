@@ -118,6 +118,38 @@ export async function clearStoredLlmKey(provider: StoredProviderId): Promise<voi
 }
 
 // ---------------------------------------------------------------------------
+// Learned reasoning budgets
+// ---------------------------------------------------------------------------
+
+/**
+ * The largest output budget that has produced a real answer for a provider:model.
+ * Reasoning models re-burn small budgets on hidden reasoning, so remembering this
+ * avoids repeating that waste on every call - and across server restarts.
+ */
+export function getReasoningBudgetFloor(key: string): number {
+  const value = Number(readSetting(`llm.budgetFloor.${key}`));
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function saveReasoningBudgetFloor(key: string, value: number): void {
+  if (!Number.isFinite(value) || value <= 0) return;
+  writeSetting(`llm.budgetFloor.${key}`, String(Math.round(value)));
+}
+
+/**
+ * Whether this provider:model had to answer through a forced tool call. Remembering
+ * it avoids repeating the rejected plain request - and its wasted reasoning - on
+ * every later call, including after a restart.
+ */
+export function hasToolModeFloor(key: string): boolean {
+  return readSetting(`llm.toolFloor.${key}`) === 'forced';
+}
+
+export function saveToolModeFloor(key: string): void {
+  writeSetting(`llm.toolFloor.${key}`, 'forced');
+}
+
+// ---------------------------------------------------------------------------
 // Web research search settings
 // ---------------------------------------------------------------------------
 
